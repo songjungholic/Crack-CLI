@@ -6,4 +6,14 @@ dist/
 __pycache__/
 **/__pycache__/
 docs/init.md
-docs/workflow-design.md
+crack_cli_modernization_spec.md
+
+# Finder/file-system "Foo 2.ext" duplicates created when copying or
+# unpacking archives. These collide with the canonical source files and
+# silently drift out of sync; ignore them so they never get committed.
+* 2.ts
+* 2.tsx
+* 2.md
+* 2.json
+* 2.yaml
+* 2.yml

@@ -81,3 +81,33 @@ Merge only runs for a complete Plan. Crack checks `plan.md` and `log.md`; if any
 Local merge switches to the target branch, merges the Plan branch, and records the result in `log.md`. Remote merge pushes the source branch, reuses or creates a PR, and runs `gh pr merge --merge`.
 
 If a conflict appears, Crack calls a Merge agent whose job is intentionally narrow: resolve the current conflict, not redesign the feature, not rewrite the Plan, not suddenly become a product manager. If the conflict cannot be fully resolved, Crack stops with `merge_needs_work` and writes the reason to the Plan log.
+
+### Configuration
+
+Crack reads `.crack/config.yaml` (or `.crackrc.yaml`) on startup. Settings include default branch mode, the agent command and extra args, verify commands, concurrency mode (`single-worktree` or `worktree`), lock mode, and state schema version. CLI flags override config values where both apply. See [docs/config.md](docs/config.md) for the full field reference.
+
+### Plan Frontmatter
+
+New plans include machine-readable YAML frontmatter in `plan.md` that stores plan id, branch, status, and per-unit lifecycle data. This lets tools parse plan state reliably without scanning Markdown headings. Legacy plans without frontmatter still work through the existing `Branch:` and `### Commit N:` parsing. See [docs/workflow-design.md](docs/workflow-design.md) for the state machine and field descriptions.
+
+### Verify
+
+Pass `--verify` to `run-next` or `run-all`, or set `verify.enabled: true` in `.crack/config.yaml`, to run a suite of shell commands — for example `npm test` — before Crack commits each implementation unit. If verify fails, the implementer gets a second attempt with the failure output tail included in its prompt. Crack will not commit until verify passes or `verify.max_fix_attempts` is exhausted.
+
+### Lifecycle Commands
+
+Four commands let you adjust individual commit units without re-running the entire plan:
+
+- `replan` — calls the Replan agent to fold pending `queue.md` requests into future commit units.
+- `retry-unit` — resets a unit back to `pending` so `run-next` picks it up again.
+- `skip-unit` — marks a unit `skipped` so the plan can complete without it.
+- `mark-unit-done` — manually marks a unit `done` with an externally-supplied commit hash.
+- `rollback-unit` — marks a unit `rolled_back` in plan state. Does not run `git revert`; the user handles the actual revert.
+
+### Worktrees
+
+When `concurrency.mode: worktree` is set in `.crack/config.yaml`, `run-next` and `run-all` place agent execution in a dedicated Git worktree under `.crack/worktrees/<plan-id>/`. The `.crack/` state directory always stays at the canonical repo root regardless of concurrency mode. Use `crack worktree ensure|list|cleanup` to manage worktrees manually.
+
+### Dashboard JSON
+
+`crack dashboard --json` prints the current state snapshot as machine-readable JSON instead of the rendered text view. Combine with `--watch` for continuous JSON output.

@@ -195,6 +195,14 @@ crack dashboard --watch --interval 5
 
 `--interval`은 `--watch`와 함께만 사용할 수 있다.
 
+`--json`을 추가하면 텍스트 대신 현재 스냅샷을 JSON 형태로 출력한다. `--watch`와 함께 사용하면 주기적으로 JSON을 출력한다.
+
+```bash
+crack dashboard --json
+crack dashboard --json --watch
+crack dashboard --json --watch --interval 10
+```
+
 ### `crack run-next`
 
 선택한 Plan의 다음 미완료 commit unit 하나만 구현한다.
@@ -222,6 +230,12 @@ crack run-next --plan .crack/plans/demo/plan.md
 crack run-next --plan .crack/plans/demo/plan.md --remote
 ```
 
+`--verify`를 추가하면 구현 결과를 commit하기 전에 설정된 verify 명령을 실행한다. verify가 실패하면 구현 에이전트가 실패 출력 tail을 포함해 다시 시도한다. `.crack/config.yaml`의 `verify.enabled: true`로 기본으로 활성화할 수 있다.
+
+```bash
+crack run-next --plan .crack/plans/demo/plan.md --verify
+```
+
 ### `crack run-all`
 
 선택한 Plan의 남은 commit unit을 `run-next` 규칙으로 끝까지 반복한다.
@@ -234,6 +248,12 @@ crack run-all --plan .crack/plans/demo/plan.md --remote
 commit unit 하나가 `needs_work`를 반환하면 즉시 멈춘다. 모든 unit이 끝나면 branch mode에 따라 로컬 완료 상태로 두거나 draft PR을 연다.
 
 `--branch-mode local|remote`와 `--remote`를 사용할 수 있다. `--remote`는 `--branch-mode remote`와 같다.
+
+`--verify`를 추가하면 각 commit unit 구현 후 commit 전에 verify 명령을 실행한다. `run-next --verify`와 같은 방식으로 동작하며, `.crack/config.yaml`의 `verify.enabled: true`로 기본으로 활성화할 수 있다.
+
+```bash
+crack run-all --plan .crack/plans/demo/plan.md --verify
+```
 
 ### `crack open-pr`
 
@@ -318,6 +338,88 @@ crack clear-pr-lock
 ```
 
 lock 제거 후 대기 중인 요청을 처리하려면 `crack drain`을 실행한다.
+
+### `crack replan`
+
+`queue.md`에 쌓인 후속 요청을 Replan agent가 `plan.md`의 미래 commit unit에 반영한다.
+
+```bash
+crack replan --plan .crack/plans/demo/plan.md
+```
+
+`queue.md`가 비어 있으면 no-op을 반환한다. agent가 `plan.md`를 업데이트하면 `queue.md`를 비운다. 완료된 unit의 제목이 변경된 것이 감지되면 오류를 내고 queue를 보존한다.
+
+### `crack retry-unit`
+
+지정한 commit unit을 `pending` 상태로 되돌려 `run-next`가 다시 처리하게 한다.
+
+```bash
+crack retry-unit --plan .crack/plans/demo/plan.md --unit 3
+```
+
+`needs_work` 또는 `done` 상태인 unit을 다시 구현할 때 사용한다. `plan.md` frontmatter와 `log.md`를 업데이트한다.
+
+### `crack skip-unit`
+
+지정한 commit unit을 `skipped`로 표시해 해당 unit 없이 plan을 완료할 수 있게 한다.
+
+```bash
+crack skip-unit --plan .crack/plans/demo/plan.md --unit 2 --reason "더 이상 필요 없는 기능"
+```
+
+`--reason`은 필수다. `log.md`에 이유가 기록되고 `plan.md` frontmatter가 업데이트된다.
+
+### `crack mark-unit-done`
+
+Crack 외부에서 만들어진 commit을 unit에 수동으로 기록한다.
+
+```bash
+crack mark-unit-done --plan .crack/plans/demo/plan.md --unit 1 --commit abc1234
+```
+
+`--commit`은 필수다. unit 상태를 `done`으로 표시하고 commit hash를 `plan.md` frontmatter에 기록한다.
+
+### `crack rollback-unit`
+
+commit unit 상태를 `rolled_back`으로 표시한다. `git revert`는 실행하지 않으며, 실제 코드 되돌리기는 사용자가 직접 처리해야 한다.
+
+```bash
+crack rollback-unit --plan .crack/plans/demo/plan.md --unit 2
+```
+
+plan state만 변경하고 `log.md`에 rollback 요청을 기록한다.
+
+### `crack worktree`
+
+`.crack/worktrees/` 아래의 git worktree를 관리한다. `concurrency.mode: worktree`가 활성화되면 `run-next`와 `run-all`이 자동으로 worktree를 사용한다. `.crack/` 상태 디렉터리는 항상 canonical 저장소 루트에 유지된다.
+
+#### `crack worktree ensure`
+
+plan에 대한 worktree를 생성하거나 이미 있으면 기존 경로를 반환한다.
+
+```bash
+crack worktree ensure --plan .crack/plans/demo/plan.md
+```
+
+#### `crack worktree list`
+
+현재 모든 worktree 목록과 경로를 출력한다.
+
+```bash
+crack worktree list
+```
+
+worktree가 없으면 `worktree: none`을 출력한다.
+
+#### `crack worktree cleanup`
+
+plan에 대한 worktree를 제거한다.
+
+```bash
+crack worktree cleanup --plan .crack/plans/demo/plan.md
+```
+
+worktree가 없으면 `worktree_cleanup: no worktree for <plan-id>`를 출력한다.
 
 ## 출력과 종료 코드
 
