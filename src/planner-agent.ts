@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { buildAgentRepairPrompt, parseJsonAgentObject, validatePlannerResult } from "./agent-protocol";
 import { withCodexCliDefaults } from "./codex-cli";
 import { runProcess } from "./process";
 
@@ -43,9 +44,25 @@ export class CodexPlannerAgent implements PlannerAgent {
     const planContent = await readFile(input.planPath, "utf8").catch(() => "");
     const prompt = buildPlannerPrompt(input, planContent);
     const finalMessage = await this.runCodex(prompt, input.repoRoot);
-    const writtenPath = parsePlanWritten(finalMessage);
+    const writtenPath = await this.parsePlanWrittenWithRepair(finalMessage, input.repoRoot);
 
     return { path: writtenPath, finalMessage };
+  }
+
+  private async parsePlanWrittenWithRepair(finalMessage: string, repoRoot: string): Promise<string> {
+    try {
+      return parsePlanWritten(finalMessage);
+    } catch (error) {
+      const repaired = await this.runCodex(
+        buildAgentRepairPrompt({
+          expectedType: "PlannerResult",
+          invalidOutput: finalMessage,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        repoRoot,
+      );
+      return parsePlanWritten(repaired);
+    }
   }
 
   private async runCodex(prompt: string, repoRoot: string): Promise<string> {
@@ -100,7 +117,10 @@ export function buildPlannerPrompt(input: PlannerAgentInput, planContent = ""): 
     "- Keep each unit concrete enough for a fresh Codex session to implement later.",
     "- Avoid overengineering; prefer clean, simple, readable steps.",
     "",
-    "When the plan is written, return exactly one final line:",
+    "When the plan is written, prefer returning this JSON object:",
+    `{ "type": "plan_written", "path": "${planPath}", "summary": "..." }`,
+    "",
+    "Legacy one-line responses are still accepted:",
     `PLAN_WRITTEN path="${planPath}"`,
     "",
     "Plan metadata:",
@@ -122,6 +142,12 @@ export function buildPlannerPrompt(input: PlannerAgentInput, planContent = ""): 
 }
 
 export function parsePlanWritten(text: string): string {
+  const json = parseJsonAgentObject(text);
+  const result = json ? validatePlannerResult(json) : undefined;
+  if (result) {
+    return result.path;
+  }
+
   const line = text
     .split(/\r?\n/)
     .map((value) => value.trim())

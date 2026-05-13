@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { parseCommitUnits } from "./implementer";
+import { LockManager } from "./locks";
+import type { LockMode } from "./locks";
 import { branchNameFromPlan, checkPlanReady } from "./plan-readiness";
 import { runProcess } from "./process";
 import { MarkdownState } from "./state";
@@ -30,6 +32,8 @@ export type OpenPullRequestOptions = {
   planPath?: string;
   receivedAt?: string;
   branchMode?: BranchPublicationMode;
+  lockMode?: LockMode;
+  maxOpenPrs?: number;
 };
 
 export type OpenPullRequestResult =
@@ -135,7 +139,11 @@ export class PullRequestRunner {
 
   async openWhenReady(options: OpenPullRequestOptions = {}): Promise<OpenPullRequestResult> {
     const branchMode = options.branchMode ?? "local";
-    const existingLock = branchMode === "remote" ? await this.state.readPrLock() : null;
+    const lockMode = options.lockMode ?? "conservative";
+    const locks = new LockManager(this.state);
+    const existingLock = branchMode === "remote"
+      ? await locks.hasBlockingLock(lockMode, options.maxOpenPrs ?? 1)
+      : false;
     if (existingLock) {
       return {
         action: "locked",
@@ -193,7 +201,9 @@ export class PullRequestRunner {
       title,
       body,
     });
-    const lockPath = await this.state.setPrLock({
+    const lockPath = await locks.setPrLock({
+      mode: lockMode,
+      planPath: selectedPlan.paths.plan,
       branchName,
       prUrl: pullRequest.url,
       status: "reviewing",
