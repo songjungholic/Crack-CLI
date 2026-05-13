@@ -3,22 +3,32 @@
 import { Router } from "./router";
 import { ImplementerRunner } from "./implementer";
 import type { RunNextResult } from "./implementer";
+import { loadConfig } from "./config";
+import { CodexImplementerAgent } from "./implementer-agent";
 import { InboxDrainer } from "./inbox";
 import type { DrainInboxResult } from "./inbox";
 import { PrCheckRunner } from "./pr-check";
 import type { PrCheckResult } from "./pr-check";
 import { PullRequestRunner } from "./pr";
 import type { BranchPublicationMode, OpenPullRequestResult } from "./pr";
-import { MergeRunner } from "./merge";
+import { GitCliLocalMergeGit, MergeRunner } from "./merge";
 import type { LocalMergeResult, RemoteMergeResult } from "./merge";
+import { CodexMergeAgent } from "./merge-agent";
 import { findRepoRoot, MarkdownState } from "./state";
+import { CodexPlannerAgent } from "./planner-agent";
+import { CodexRouterAgent } from "./router-agent";
 import { RunAllRunner } from "./run-all";
 import type { RunAllResult } from "./run-all";
+import { UnitLifecycleRunner } from "./lifecycle";
+import { ReplanRunner } from "./replan";
+import { CodexReplanAgent } from "./replan-agent";
+import { WorktreeManager } from "./worktree";
 import {
   parseDashboardWatchInterval,
   readDashboardSnapshot,
   renderDashboard,
   watchDashboard,
+  watchDashboardJson,
 } from "./dashboard";
 
 type CommandResult = {
@@ -55,6 +65,7 @@ async function run(argv: string[]): Promise<CommandResult> {
 
   const root = stringFlag(args, "root") ?? findRepoRoot();
   const state = new MarkdownState(root);
+  const config = await loadConfig(root);
 
   if (args.command === "init") {
     await state.initialize();
@@ -67,7 +78,15 @@ async function run(argv: string[]): Promise<CommandResult> {
       throw new Error(`${args.command} requires a prompt`);
     }
 
-    const decision = await new Router(state).route(prompt, {
+    const decision = await new Router(
+      state,
+      new CodexRouterAgent(config.agent),
+      new CodexPlannerAgent(config.agent),
+      undefined,
+      config.branchPrefix,
+      config.locks.mode,
+      config.locks.maxOpenPrs,
+    ).route(prompt, {
       planPath: stringFlag(args, "plan"),
       branchName: stringFlag(args, "branch"),
       planTitle: stringFlag(args, "title"),
@@ -93,15 +112,28 @@ async function run(argv: string[]): Promise<CommandResult> {
   }
 
   if (args.command === "run-next") {
-    const branchMode = parseBranchMode(args);
-    const result = await new ImplementerRunner(state).runNext({
-      planPath: stringFlag(args, "plan"),
+    const branchMode = parseBranchMode(args, config.branchMode);
+    const planPath = stringFlag(args, "plan");
+    const executionRoot = await executionRootForPlan(state, config.concurrency.mode, planPath);
+    const result = await new ImplementerRunner(
+      state,
+      new CodexImplementerAgent(config.agent),
+      undefined,
+      undefined,
+      executionRoot,
+    ).runNext({
+      planPath,
+      verify: args.flags.has("verify") || config.verify.enabled,
+      verifyCommands: config.verify.commands,
+      maxFixAttempts: config.verify.maxFixAttempts,
     });
 
     if (result.action === "committed" || result.action === "skipped") {
       const pullRequest = await new PullRequestRunner(state).openWhenReady({
         planPath: result.planPath,
         branchMode,
+        lockMode: config.locks.mode,
+        maxOpenPrs: config.locks.maxOpenPrs,
       });
       const message = formatRunNextResult(result);
 
@@ -119,6 +151,8 @@ async function run(argv: string[]): Promise<CommandResult> {
       const pullRequest = await new PullRequestRunner(state).openWhenReady({
         planPath: result.planPath,
         branchMode,
+        lockMode: config.locks.mode,
+        maxOpenPrs: config.locks.maxOpenPrs,
       });
 
       return {
@@ -131,11 +165,21 @@ async function run(argv: string[]): Promise<CommandResult> {
   }
 
   if (args.command === "run-all") {
-    const result = await new RunAllRunner(state).runAll({
-      planPath: stringFlag(args, "plan"),
-      branchMode: parseBranchMode(args),
+    const planPath = stringFlag(args, "plan");
+    const executionRoot = await executionRootForPlan(state, config.concurrency.mode, planPath);
+    const result = await new RunAllRunner(
+      state,
+      new ImplementerRunner(state, new CodexImplementerAgent(config.agent), undefined, undefined, executionRoot),
+    ).runAll({
+      planPath,
+      branchMode: parseBranchMode(args, config.branchMode),
       merge: args.flags.has("merge"),
       targetBranch: stringFlag(args, "target"),
+      verify: args.flags.has("verify") || config.verify.enabled,
+      verifyCommands: config.verify.commands,
+      maxFixAttempts: config.verify.maxFixAttempts,
+      lockMode: config.locks.mode,
+      maxOpenPrs: config.locks.maxOpenPrs,
     });
 
     return {
@@ -144,11 +188,88 @@ async function run(argv: string[]): Promise<CommandResult> {
     };
   }
 
+  if (args.command === "replan") {
+    const result = await new ReplanRunner(state, new CodexReplanAgent(config.agent)).replan({
+      planPath: requiredStringFlag(args, "plan"),
+    });
+
+    return { status: 0, message: result.message };
+  }
+
+  if (args.command === "retry-unit") {
+    const result = await new UnitLifecycleRunner(state).retryUnit({
+      planPath: requiredStringFlag(args, "plan"),
+      unitNumber: requiredNumberFlag(args, "unit"),
+    });
+
+    return { status: 0, message: result.message };
+  }
+
+  if (args.command === "skip-unit") {
+    const result = await new UnitLifecycleRunner(state).skipUnit({
+      planPath: requiredStringFlag(args, "plan"),
+      unitNumber: requiredNumberFlag(args, "unit"),
+      reason: requiredStringFlag(args, "reason"),
+    });
+
+    return { status: 0, message: result.message };
+  }
+
+  if (args.command === "mark-unit-done") {
+    const result = await new UnitLifecycleRunner(state).markUnitDone({
+      planPath: requiredStringFlag(args, "plan"),
+      unitNumber: requiredNumberFlag(args, "unit"),
+      commit: requiredStringFlag(args, "commit"),
+    });
+
+    return { status: 0, message: result.message };
+  }
+
+  if (args.command === "rollback-unit") {
+    const result = await new UnitLifecycleRunner(state).rollbackUnit({
+      planPath: requiredStringFlag(args, "plan"),
+      unitNumber: requiredNumberFlag(args, "unit"),
+    });
+
+    return { status: 0, message: `rollback unit ${result.unitNumber}: ${result.message}` };
+  }
+
+  if (args.command === "worktree") {
+    const subcommand = args.values[0];
+    const worktrees = new WorktreeManager(state);
+    if (subcommand === "ensure") {
+      const worktreePath = await worktrees.ensureForPlan(requiredStringFlag(args, "plan"));
+      return { status: 0, message: `worktree: ${worktreePath}` };
+    }
+    if (subcommand === "list") {
+      const infos = await worktrees.list();
+      return {
+        status: 0,
+        message: infos.length === 0 ? "worktree: none" : infos.map((info) => `${info.planId}: ${info.path}`).join("\n"),
+      };
+    }
+    if (subcommand === "cleanup") {
+      const info = await worktrees.cleanupForPlan(requiredStringFlag(args, "plan"));
+      return {
+        status: 0,
+        message: info.exists ? `worktree_cleanup: ${info.path}` : `worktree_cleanup: no worktree for ${info.planId}`,
+      };
+    }
+
+    throw new Error("worktree requires a subcommand: ensure, list, or cleanup");
+  }
+
   if (args.command === "merge") {
-    const branchMode = parseBranchMode(args);
-    const mergeRunner = new MergeRunner(state);
+    const branchMode = parseBranchMode(args, config.branchMode);
+    const planPath = stringFlag(args, "plan");
+    const executionRoot = await executionRootForPlan(state, config.concurrency.mode, planPath);
+    const mergeRunner = new MergeRunner(
+      state,
+      new CodexMergeAgent(config.agent),
+      new GitCliLocalMergeGit(executionRoot),
+    );
     const options = {
-      planPath: stringFlag(args, "plan"),
+      planPath,
       targetBranch: stringFlag(args, "target"),
     };
     const result = branchMode === "remote"
@@ -163,7 +284,8 @@ async function run(argv: string[]): Promise<CommandResult> {
 
   if (args.command === "dashboard") {
     if (args.flags.has("watch")) {
-      await watchDashboard(state, {
+      const watch = args.flags.has("json") ? watchDashboardJson : watchDashboard;
+      await watch(state, {
         intervalSeconds: parseDashboardWatchInterval(args.flags.get("interval")),
       });
     }
@@ -173,13 +295,15 @@ async function run(argv: string[]): Promise<CommandResult> {
     }
 
     const snapshot = await readDashboardSnapshot(state);
-    return { status: 0, message: renderDashboard(snapshot) };
+    return { status: 0, message: args.flags.has("json") ? JSON.stringify(snapshot, null, 2) : renderDashboard(snapshot) };
   }
 
   if (args.command === "open-pr") {
     const result = await new PullRequestRunner(state).openWhenReady({
       planPath: stringFlag(args, "plan"),
       branchMode: parseBranchMode(args, "remote"),
+      lockMode: config.locks.mode,
+      maxOpenPrs: config.locks.maxOpenPrs,
     });
 
     return {
@@ -257,6 +381,16 @@ function requiredStringFlag(args: ParsedArgs, name: string): string {
   return value;
 }
 
+function requiredNumberFlag(args: ParsedArgs, name: string): number {
+  const value = requiredStringFlag(args, name);
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number)) {
+    throw new Error(`--${name} must be a number`);
+  }
+
+  return number;
+}
+
 function parseBranchMode(args: ParsedArgs, defaultMode: BranchPublicationMode = "local"): BranchPublicationMode {
   if (args.flags.has("remote")) {
     return "remote";
@@ -274,6 +408,31 @@ function parseBranchMode(args: ParsedArgs, defaultMode: BranchPublicationMode = 
   throw new Error("--branch-mode must be local or remote");
 }
 
+async function executionRootForPlan(
+  state: MarkdownState,
+  mode: "single-worktree" | "worktree",
+  planPath?: string,
+): Promise<string> {
+  if (mode !== "worktree") {
+    return state.repoRoot;
+  }
+
+  const resolvedPlanPath = planPath ?? await singleActivePlanPath(state);
+  return new WorktreeManager(state).ensureForPlan(resolvedPlanPath);
+}
+
+async function singleActivePlanPath(state: MarkdownState): Promise<string> {
+  const activePlans = await state.listActivePlans();
+  if (activePlans.length === 0) {
+    throw new Error("No active plans found");
+  }
+  if (activePlans.length > 1) {
+    throw new Error("Multiple active plans found; pass --plan <path>");
+  }
+
+  return activePlans[0].plan;
+}
+
 function helpText(): string {
   return [
     "Usage: crack <command> [options]",
@@ -282,10 +441,18 @@ function helpText(): string {
     "  init",
     "  submit <prompt> [--plan <path>] [--branch <name>] [--title <title>] [--reason <text>]",
     "  route <prompt> [--plan <path>] [--branch <name>] [--title <title>] [--reason <text>]",
-    "  run-next [--plan <path>] [--branch-mode local|remote] [--remote]",
-    "  run-all [--plan <path>] [--merge] [--target <branch>] [--branch-mode local|remote] [--remote]",
+    "  run-next [--plan <path>] [--branch-mode local|remote] [--remote] [--verify]",
+    "  run-all [--plan <path>] [--merge] [--target <branch>] [--branch-mode local|remote] [--remote] [--verify]",
+    "  replan --plan <path>",
+    "  retry-unit --plan <path> --unit <number>",
+    "  skip-unit --plan <path> --unit <number> --reason <text>",
+    "  mark-unit-done --plan <path> --unit <number> --commit <sha>",
+    "  rollback-unit --plan <path> --unit <number>",
+    "  worktree ensure --plan <path>",
+    "  worktree list",
+    "  worktree cleanup --plan <path>",
     "  merge [--plan <path>] [--target <branch>] [--branch-mode local|remote] [--remote]",
-    "  dashboard [--root <path>] [--watch] [--interval <seconds>]",
+    "  dashboard [--root <path>] [--watch] [--interval <seconds>] [--json]",
     "  open-pr [--plan <path>] [--branch-mode local|remote] [--remote]",
     "  pr-check",
     "  drain",

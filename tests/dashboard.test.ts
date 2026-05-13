@@ -197,6 +197,22 @@ test("parseDashboardWatchInterval accepts only positive seconds", () => {
   assert.throws(() => parseDashboardWatchInterval("abc"), /--interval must be a positive number of seconds/);
 });
 
+test("readDashboardSnapshot emits schema_version and not schemaVersion", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+
+    const snapshot = await readDashboardSnapshot(state, {
+      gitStatusReader: new StubGitStatusReader(parseGitStatus("")),
+    });
+
+    assert.equal(snapshot.schema_version, 1);
+    assert.ok(!("schemaVersion" in snapshot), "schemaVersion must not be present on DashboardSnapshot");
+    const json = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
+    assert.equal(json["schema_version"], 1);
+    assert.ok(!("schemaVersion" in json), "schemaVersion must not appear in JSON output");
+  });
+});
+
 test("refreshDashboard writes one cleared dashboard render", async () => {
   await withRepo(async (root) => {
     const state = new MarkdownState(root);
@@ -251,6 +267,7 @@ class StubGitStatusReader implements GitStatusReader {
 
 function sampleDashboardSnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
   return {
+    schema_version: 1,
     repoRoot: "/repo/demo",
     crackDir: "/repo/demo/.crack",
     initialized: true,
@@ -267,6 +284,16 @@ function sampleDashboardSnapshot(overrides: Partial<DashboardSnapshot> = {}): Da
       prUrl: "https://github.com/example/repo/pull/7",
       status: "reviewing",
     },
+    locks: [
+      {
+        path: "/repo/demo/.crack/pr-lock.md",
+        raw: "",
+        valid: true,
+        branchName: "codex/demo",
+        prUrl: "https://github.com/example/repo/pull/7",
+        status: "reviewing",
+      },
+    ],
     plans: [
       {
         directory: "/repo/demo/.crack/plans/demo",
@@ -275,8 +302,18 @@ function sampleDashboardSnapshot(overrides: Partial<DashboardSnapshot> = {}): Da
         logPath: "/repo/demo/.crack/plans/demo/log.md",
         relativeDirectory: ".crack/plans/demo",
         relativePlanPath: ".crack/plans/demo/plan.md",
+        id: "demo",
         branchName: "codex/demo",
         title: "Demo Dashboard",
+        status: "running",
+        progress: {
+          done: 1,
+          total: 3,
+        },
+        nextUnit: {
+          number: 2,
+          title: "Render dashboard",
+        },
         commitUnits: {
           total: 3,
           completed: 1,
