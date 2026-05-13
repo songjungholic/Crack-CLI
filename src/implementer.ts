@@ -5,8 +5,12 @@ import { changedPathsSince, dirtyPaths, GitCliBranchManager, GitCliCommitter } f
 import type { BranchManager, Committer } from "./git";
 import { CodexImplementerAgent } from "./implementer-agent";
 import type { ImplementerAgent } from "./implementer-agent";
+import { loadPlanState, markUnitStatus, nextPendingUnit, writePlanState } from "./plan-state";
 import { MarkdownState } from "./state";
 import type { PlanPaths } from "./state";
+import { runVerifyCommands, verifyOutputTail } from "./verify";
+import type { VerifyResult } from "./verify";
+import { assertWriteGuard } from "./write-guards";
 
 export type CommitUnit = {
   number: number;
@@ -17,6 +21,9 @@ export type CommitUnit = {
 export type RunNextOptions = {
   planPath?: string;
   receivedAt?: string;
+  verify?: boolean;
+  verifyCommands?: string[];
+  maxFixAttempts?: number;
 };
 
 export type RunNextResult =
@@ -56,22 +63,27 @@ export class ImplementerRunner {
   private readonly agent: ImplementerAgent;
   private readonly committer: Committer;
   private readonly branchManager: BranchManager;
+  private readonly executionRoot: string;
 
   constructor(
     state: MarkdownState,
     agent: ImplementerAgent = new CodexImplementerAgent(),
     committer?: Committer,
     branchManager?: BranchManager,
+    executionRoot = state.repoRoot,
   ) {
     this.state = state;
     this.agent = agent;
-    this.committer = committer ?? new GitCliCommitter(state.repoRoot);
-    this.branchManager = branchManager ?? new GitCliBranchManager(state.repoRoot);
+    this.executionRoot = executionRoot;
+    this.committer = committer ?? new GitCliCommitter(executionRoot);
+    this.branchManager = branchManager ?? new GitCliBranchManager(executionRoot);
   }
 
   async runNext(options: RunNextOptions = {}): Promise<RunNextResult> {
     const selectedPlan = await this.selectPlan(options.planPath);
-    const unit = selectNextCommitUnit(selectedPlan.planContent, selectedPlan.logContent);
+    const loadedPlanState = loadPlanState(selectedPlan.planContent, selectedPlan.logContent);
+    let currentPlanState = loadedPlanState.state;
+    const unit = selectNextCommitUnitFromState(selectedPlan.planContent, selectedPlan.logContent);
 
     if (!unit) {
       return {
@@ -94,6 +106,10 @@ export class ImplementerRunner {
 
     await this.branchManager.prepareBranch(branchName);
 
+    currentPlanState = markUnitStatus(currentPlanState, unit.number, "running", {
+      now: options.receivedAt,
+    });
+    await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
     await this.state.appendPlanLog(
       selectedPlan.paths,
       [`Started commit unit ${unit.number}: ${unit.title}.`],
@@ -102,8 +118,8 @@ export class ImplementerRunner {
 
     const beforeStatus = await this.committer.status();
     const previousCommit = await this.committer.headSummary();
-    const implementation = await this.agent.implement({
-      repoRoot: this.state.repoRoot,
+    let implementation = await this.agent.implement({
+      repoRoot: this.executionRoot,
       planPath: selectedPlan.paths.plan,
       planContent: selectedPlan.planContent,
       unitNumber: unit.number,
@@ -114,6 +130,11 @@ export class ImplementerRunner {
     });
 
     if (implementation.review.status === "needs_work") {
+      currentPlanState = markUnitStatus(currentPlanState, unit.number, "needs_work", {
+        reason: implementation.review.reason,
+        now: options.receivedAt,
+      });
+      await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
       await this.state.appendPlanLog(
         selectedPlan.paths,
         [
@@ -131,8 +152,82 @@ export class ImplementerRunner {
       };
     }
 
+    const verifyCommands = options.verifyCommands ?? [];
+    if (options.verify || verifyCommands.length > 0) {
+      let fixAttempts = 0;
+      const maxFixAttempts = options.maxFixAttempts ?? 0;
+
+      while (true) {
+        const verifyResult = await this.verify(selectedPlan.paths, verifyCommands, options.receivedAt);
+        if (verifyResult.status === "passed") {
+          break;
+        }
+
+        if (fixAttempts >= maxFixAttempts) {
+          currentPlanState = markUnitStatus(currentPlanState, unit.number, "needs_work", {
+            reason: verifyResult.summary,
+            now: options.receivedAt,
+          });
+          await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
+          return {
+            action: "needs_work",
+            planPath: selectedPlan.paths.plan,
+            unitNumber: unit.number,
+            reason: verifyResult.summary,
+          };
+        }
+
+        fixAttempts += 1;
+        await this.state.appendPlanLog(
+          selectedPlan.paths,
+          [`Retrying commit unit ${unit.number} after verify failure (${fixAttempts}/${maxFixAttempts}).`],
+          options.receivedAt,
+        );
+        implementation = await this.agent.implement({
+          repoRoot: this.executionRoot,
+          planPath: selectedPlan.paths.plan,
+          planContent: selectedPlan.planContent,
+          unitNumber: unit.number,
+          unitTitle: unit.title,
+          unitContent: unit.content,
+          previousCommit,
+          gitStatus: beforeStatus.raw,
+          priorFailure: {
+            commands: verifyCommands,
+            failedCommand: verifyResult.failedCommand.command,
+            outputTail: verifyOutputTail(verifyResult.failedCommand),
+            sessionId: implementation.sessionId,
+          },
+        });
+
+        if (implementation.review.status === "needs_work") {
+          currentPlanState = markUnitStatus(currentPlanState, unit.number, "needs_work", {
+            reason: implementation.review.reason,
+            now: options.receivedAt,
+          });
+          await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
+          await this.state.appendPlanLog(
+            selectedPlan.paths,
+            [
+              `Codex session: ${implementation.sessionId}.`,
+              `Commit unit ${unit.number} needs more work: ${implementation.review.reason}`,
+            ],
+            options.receivedAt,
+          );
+
+          return {
+            action: "needs_work",
+            planPath: selectedPlan.paths.plan,
+            unitNumber: unit.number,
+            reason: implementation.review.reason,
+          };
+        }
+      }
+    }
+
     const afterStatus = await this.committer.status();
     const pathsToCommit = changedPathsSince(beforeStatus, afterStatus);
+    assertWriteGuard({ role: "implementer", changedPaths: pathsToCommit });
 
     if (pathsToCommit.length === 0) {
       const message = "No new git changes were produced.";
@@ -146,6 +241,11 @@ export class ImplementerRunner {
         ],
         options.receivedAt,
       );
+      currentPlanState = markUnitStatus(currentPlanState, unit.number, "skipped", {
+        reason: message,
+        now: options.receivedAt,
+      });
+      await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
 
       return {
         action: "skipped",
@@ -168,6 +268,11 @@ export class ImplementerRunner {
       ],
       options.receivedAt,
     );
+    currentPlanState = markUnitStatus(currentPlanState, unit.number, "done", {
+      commit: commitHash,
+      now: options.receivedAt,
+    });
+    await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
 
     return {
       action: "committed",
@@ -196,6 +301,36 @@ export class ImplementerRunner {
     }
 
     return readSelectedPlan(activePlans[0]);
+  }
+
+  private async verify(paths: PlanPaths, commands: string[], receivedAt?: string): Promise<VerifyResult> {
+    if (commands.length === 0) {
+      await this.state.appendPlanLog(paths, ["Verify enabled but no commands configured; treated as passed."], receivedAt);
+      return { status: "passed", commands: [] };
+    }
+
+    const result = await runVerifyCommands({
+      cwd: this.executionRoot,
+      commands,
+      logDir: paths.directory,
+    });
+    if (result.status === "passed") {
+      await this.state.appendPlanLog(
+        paths,
+        [`Verify passed: ${commands.join(" && ")}.`],
+        receivedAt,
+      );
+      return result;
+    }
+
+    const entries = [
+      result.summary,
+      result.outputPath ? `Verify output: ${result.outputPath}` : "",
+      verifyOutputTail(result.failedCommand) ? `Verify output tail:\n${verifyOutputTail(result.failedCommand)}` : "",
+    ].filter(Boolean);
+    await this.state.appendPlanLog(paths, entries, receivedAt);
+
+    return result;
   }
 }
 
@@ -239,6 +374,21 @@ export function completedCommitUnitNumbers(logContent: string): Set<number> {
 export function selectNextCommitUnit(planContent: string, logContent: string): CommitUnit | undefined {
   const completed = completedCommitUnitNumbers(logContent);
   return parseCommitUnits(planContent).find((unit) => !completed.has(unit.number));
+}
+
+function selectNextCommitUnitFromState(planContent: string, logContent: string): CommitUnit | undefined {
+  const loaded = loadPlanState(planContent, logContent);
+  const stateUnit = loaded.hasFrontmatter ? nextPendingUnit(loaded.state) : undefined;
+  if (!stateUnit) {
+    return selectNextCommitUnit(planContent, logContent);
+  }
+
+  const legacyUnit = parseCommitUnits(loaded.body).find((unit) => unit.number === stateUnit.id);
+  return legacyUnit ?? {
+    number: stateUnit.id,
+    title: stateUnit.title,
+    content: `### Commit ${stateUnit.id}: ${stateUnit.title}`,
+  };
 }
 
 function branchNameFromPlan(content: string): string | undefined {

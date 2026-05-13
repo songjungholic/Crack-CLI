@@ -1,10 +1,13 @@
-import { GitCliBranchManager } from "./git";
+import { changedPathsSince, GitCliBranchManager, GitCliCommitter } from "./git";
 import type { BranchManager } from "./git";
+import { LockManager } from "./locks";
+import type { LockMode } from "./locks";
 import { CodexPlannerAgent } from "./planner-agent";
 import type { PlannerAgent } from "./planner-agent";
 import { CodexRouterAgent } from "./router-agent";
 import type { RouterAgent, RouterAgentDecision } from "./router-agent";
 import { MarkdownState, slugify, titleFromPrompt } from "./state";
+import { assertWriteGuard } from "./write-guards";
 
 export type RouteAction = "pause_for_pr_review" | "route_to_existing_plan" | "create_new_plan";
 
@@ -27,24 +30,34 @@ export class Router {
   private readonly agent: RouterAgent;
   private readonly planner: PlannerAgent;
   private readonly branchManager: BranchManager;
+  private readonly branchPrefix: string;
+  private readonly lockMode: LockMode;
+  private readonly maxOpenPrs: number;
 
   constructor(
     state: MarkdownState,
     agent: RouterAgent = new CodexRouterAgent(),
     planner: PlannerAgent = new CodexPlannerAgent(),
     branchManager?: BranchManager,
+    branchPrefix = "codex/",
+    lockMode: LockMode = "conservative",
+    maxOpenPrs = 1,
   ) {
     this.state = state;
     this.agent = agent;
     this.planner = planner;
     this.branchManager = branchManager ?? new GitCliBranchManager(state.repoRoot);
+    this.branchPrefix = branchPrefix;
+    this.lockMode = lockMode;
+    this.maxOpenPrs = maxOpenPrs;
   }
 
   async route(prompt: string, options: RouteOptions = {}): Promise<RouteDecision> {
     await this.state.initialize();
 
+    const lockManager = new LockManager(this.state);
     const prLock = await this.state.readPrLock();
-    if (prLock) {
+    if (await lockManager.hasBlockingLock(this.lockMode, this.maxOpenPrs)) {
       const reason = options.reason ?? "PR review lock is active, so new requests are paused.";
       const target = await this.state.appendInbox(prompt, reason, options.receivedAt);
       return { action: "pause_for_pr_review", target, reason };
@@ -72,7 +85,7 @@ export class Router {
     }
 
     const title = options.planTitle ?? titleFromPrompt(prompt);
-    const branchName = options.branchName ?? `codex/${slugify(title).toLowerCase()}`;
+    const branchName = options.branchName ?? this.defaultBranchName(title);
     const reason = options.reason ?? "No PR lock or selected active plan; created a new plan.";
     const paths = await this.createNewPlan({
       branchName,
@@ -101,7 +114,7 @@ export class Router {
     }
 
     const title = decision.planTitle ?? titleFromPrompt(prompt);
-    const branchName = decision.branchName ?? `codex/${slugify(title).toLowerCase()}`;
+    const branchName = decision.branchName ?? this.defaultBranchName(title);
     const planPath = await this.createNewPlan({
       branchName,
       planTitle: title,
@@ -123,6 +136,8 @@ export class Router {
     await this.branchManager.prepareBranch(options.branchName);
 
     const paths = await this.state.createPlan(options);
+    const plannerCommitter = new GitCliCommitter(this.state.repoRoot);
+    const beforePlannerStatus = await plannerCommitter.status().catch(() => null);
     await this.planner.writePlan({
       repoRoot: this.state.repoRoot,
       branchName: options.branchName,
@@ -133,6 +148,14 @@ export class Router {
       prompt: options.prompt,
       reason: options.reason,
     });
+    const afterPlannerStatus = beforePlannerStatus ? await plannerCommitter.status().catch(() => null) : null;
+    if (beforePlannerStatus && afterPlannerStatus) {
+      assertWriteGuard({
+        role: "planner",
+        changedPaths: changedPathsSince(beforePlannerStatus, afterPlannerStatus),
+        allowedPaths: [relativePath(this.state.repoRoot, paths.plan)],
+      });
+    }
     await this.state.appendPlanLog(
       paths,
       [
@@ -143,6 +166,10 @@ export class Router {
     );
 
     return paths.plan;
+  }
+
+  private defaultBranchName(title: string): string {
+    return `${this.branchPrefix}${slugify(title).toLowerCase()}`;
   }
 }
 

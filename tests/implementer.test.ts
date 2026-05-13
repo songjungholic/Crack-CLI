@@ -8,7 +8,7 @@ import type { BranchManager, Committer, GitStatusSnapshot } from "../src/git";
 import { dirtyPaths, parseGitStatus, stagedPaths } from "../src/git";
 import { ImplementerRunner, parseCommitUnits, selectNextCommitUnit } from "../src/implementer";
 import type { ImplementerAgent, ImplementerAgentInput, ImplementerAgentResult } from "../src/implementer-agent";
-import { parseCommitUnitReview, parseSessionId } from "../src/implementer-agent";
+import { buildRetryPrompt, parseCommitUnitReview, parseSessionId } from "../src/implementer-agent";
 import { MarkdownState } from "../src/state";
 
 test("parseCommitUnits reads commit headings and content", () => {
@@ -259,6 +259,105 @@ test("runNext skips a ready unit when no git changes are produced", async () => 
     const log = await readFile(plan.log, "utf8");
     assert.match(log, /Skipped commit unit 1: No new git changes were produced\./);
     assert.match(log, /Completed commit unit 1\./);
+  });
+});
+
+test("buildRetryPrompt anchors itself to the unit and plan and carries the failure tail", () => {
+  const prompt = buildRetryPrompt({
+    repoRoot: "/repo",
+    planPath: "/repo/.crack/plans/demo/plan.md",
+    planContent: "# Plan",
+    unitNumber: 3,
+    unitTitle: "Wire CLI",
+    unitContent: "### Commit 3: Wire CLI",
+    previousCommit: null,
+    gitStatus: "",
+    priorFailure: {
+      commands: ["npm test"],
+      failedCommand: "npm test",
+      outputTail: "FAIL src/foo.test.ts (timeout)",
+      sessionId: "11111111-2222-3333-4444-555555555555",
+    },
+  });
+
+  assert.match(
+    prompt,
+    /Re-implementing commit unit 3 \(Wire CLI\) for plan \.crack\/plans\/demo\/plan\.md\./,
+  );
+  assert.match(prompt, /Previous verify failed; here is the tail\./);
+  assert.match(prompt, /Failed command: npm test/);
+  assert.match(prompt, /Output tail:/);
+  assert.match(prompt, /FAIL src\/foo\.test\.ts \(timeout\)/);
+  assert.match(prompt, /Please fix the issues so the verify command passes\./);
+});
+
+test("buildRetryPrompt without priorFailure falls back to the fresh implementation prompt", () => {
+  const prompt = buildRetryPrompt({
+    repoRoot: "/repo",
+    planPath: "/repo/.crack/plans/demo/plan.md",
+    planContent: "# Plan: Demo\n\nBranch: codex/demo\n",
+    unitNumber: 1,
+    unitTitle: "Add model",
+    unitContent: "### Commit 1: Add model",
+    previousCommit: null,
+    gitStatus: "",
+  });
+
+  assert.match(prompt, /Agent 2: Implementer/);
+  assert.doesNotMatch(prompt, /Re-implementing commit unit/);
+});
+
+test("runNext passes prior verify failure to agent on retry", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const plan = await state.createPlan({
+      branchName: "codex/current",
+      planTitle: "Current",
+      prompt: "Initial request",
+      reason: "test setup",
+    });
+    await writePlan(plan.plan);
+
+    const agent = new StubImplementerAgent({
+      sessionId: "session-1",
+      implementationMessage: "implemented",
+      reviewMessage: 'COMMIT_UNIT_READY title="Add model" summary="Looks good."',
+      review: {
+        status: "ready",
+        title: "Add model",
+        summary: "Looks good.",
+      },
+    });
+    const committer = new StubCommitter([
+      parseGitStatus(""),
+      parseGitStatus(" M .crack/plans/current/log.md\n"),
+    ]);
+    const branches = new StubBranchManager();
+
+    // "false" exits with code 1 on any POSIX system → always fails
+    const result = await new ImplementerRunner(state, agent, committer, branches).runNext({
+      planPath: plan.plan,
+      verify: true,
+      verifyCommands: ["false"],
+      maxFixAttempts: 1,
+    });
+
+    // verify fails twice (once before retry, once after) → needs_work
+    assert.equal(result.action, "needs_work");
+
+    // agent.implement was called twice: initial + one retry
+    assert.equal(agent.inputs.length, 2);
+
+    // first call has no priorFailure
+    assert.equal(agent.inputs[0].priorFailure, undefined);
+
+    // second call carries the failure context
+    const retryInput = agent.inputs[1];
+    assert.ok(retryInput.priorFailure, "retry call must include priorFailure");
+    assert.equal(retryInput.priorFailure.sessionId, "session-1");
+    assert.deepEqual(retryInput.priorFailure.commands, ["false"]);
+    assert.equal(retryInput.priorFailure.failedCommand, "false");
+    assert.ok(typeof retryInput.priorFailure.outputTail === "string");
   });
 });
 

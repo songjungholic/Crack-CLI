@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-import { parseGitStatus } from "./git";
+import { changedPathsSince, parseGitStatus } from "./git";
 import type { GitStatusSnapshot } from "./git";
 import { CodexMergeAgent } from "./merge-agent";
 import type { MergeAgent } from "./merge-agent";
@@ -13,6 +13,7 @@ import { runProcess } from "./process";
 import type { ProcessResult } from "./process";
 import { MarkdownState } from "./state";
 import type { PlanPaths } from "./state";
+import { assertWriteGuard } from "./write-guards";
 
 export type LocalMergeOptions = {
   planPath?: string;
@@ -372,6 +373,7 @@ export class MergeRunner {
       sourceBranch,
       targetBranch,
       mergeResult,
+      unmergedPaths,
       receivedAt: options.receivedAt,
     });
   }
@@ -545,6 +547,7 @@ export class MergeRunner {
     sourceBranch: string;
     targetBranch: string;
     mergeResult: GitCommandResult;
+    unmergedPaths: string[];
     receivedAt?: string;
   }): Promise<LocalMergeResult> {
     const resolution = await this.resolveConflictState({
@@ -553,6 +556,7 @@ export class MergeRunner {
       targetBranch: options.targetBranch,
       mergeMode: "local",
       mergeResult: options.mergeResult,
+      unmergedPaths: options.unmergedPaths,
     });
 
     if (resolution.status === "needs_work") {
@@ -590,6 +594,7 @@ export class MergeRunner {
     targetBranch: string;
     mergeMode: "local" | "remote";
     mergeResult: GitCommandResult;
+    unmergedPaths: string[];
   }): Promise<ConflictResolutionResult> {
     const gitStatus = await this.git.status();
     const agentResult = await this.agent.resolveConflicts({
@@ -608,6 +613,13 @@ export class MergeRunner {
         reason: `Merge agent needs work: ${agentResult.reason}`,
       };
     }
+
+    const afterAgentStatus = await this.git.status();
+    assertWriteGuard({
+      role: "merge",
+      changedPaths: changedPathsSince(gitStatus, afterAgentStatus),
+      allowedPaths: options.unmergedPaths,
+    });
 
     const remainingUnmergedPaths = await this.git.unmergedPaths();
     if (remainingUnmergedPaths.length > 0) {
@@ -677,6 +689,7 @@ export class MergeRunner {
       targetBranch: options.targetBranch,
       mergeMode: "remote",
       mergeResult,
+      unmergedPaths,
     });
   }
 
