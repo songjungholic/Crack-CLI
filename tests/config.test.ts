@@ -1,0 +1,81 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { loadConfig, parseSimpleYaml } from "../src/config";
+
+test("loadConfig returns conservative defaults when no config exists", async () => {
+  await withTempDir(async (root) => {
+    const config = await loadConfig(root);
+
+    assert.equal(config.branchMode, "local");
+    assert.equal(config.branchPrefix, "codex/");
+    assert.equal(config.verify.enabled, false);
+    assert.equal(config.concurrency.mode, "single-worktree");
+    assert.equal(config.locks.mode, "conservative");
+  });
+});
+
+test("loadConfig reads .crack/config.yaml before .crackrc.yaml", async () => {
+  await withTempDir(async (root) => {
+    await mkdir(path.join(root, ".crack"), { recursive: true });
+    await writeFile(path.join(root, ".crackrc.yaml"), "branch_prefix: ignored/\n", "utf8");
+    await writeFile(
+      path.join(root, ".crack", "config.yaml"),
+      [
+        "default_branch: trunk",
+        "branch_prefix: ai/",
+        "branch_mode: remote",
+        "agent:",
+        "  command: codex-dev",
+        "  extra_args:",
+        "    - --fast",
+        "verify:",
+        "  enabled: true",
+        "  commands:",
+        "    - npm test",
+        "  max_fix_attempts: 2",
+        "concurrency:",
+        "  mode: worktree",
+        "  max_parallel_plans: 3",
+        "locks:",
+        "  mode: per-plan",
+        "  max_open_prs: 2",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const config = await loadConfig(root);
+
+    assert.equal(config.defaultBranch, "trunk");
+    assert.equal(config.branchPrefix, "ai/");
+    assert.equal(config.branchMode, "remote");
+    assert.equal(config.agent.command, "codex-dev");
+    assert.deepEqual(config.agent.extraArgs, ["--fast"]);
+    assert.deepEqual(config.verify.commands, ["npm test"]);
+    assert.equal(config.verify.maxFixAttempts, 2);
+    assert.equal(config.concurrency.mode, "worktree");
+    assert.equal(config.concurrency.maxParallelPlans, 3);
+    assert.equal(config.locks.mode, "per-plan");
+    assert.equal(config.locks.maxOpenPrs, 2);
+  });
+});
+
+test("parseSimpleYaml parses inline arrays and comments", () => {
+  assert.deepEqual(parseSimpleYaml("agent:\n  extra_args: [--one, --two] # comment\n"), {
+    agent: {
+      extra_args: ["--one", "--two"],
+    },
+  });
+});
+
+async function withTempDir(run: (root: string) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(path.join(tmpdir(), "crack-config-"));
+  try {
+    await run(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
