@@ -6,4 +6,4 @@ dist/
 __pycache__/
 **/__pycache__/
 docs/init.md
-docs/workflow-design.md
+crack_cli_modernization_spec.md
