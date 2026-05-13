@@ -262,6 +262,60 @@ test("runNext skips a ready unit when no git changes are produced", async () => 
   });
 });
 
+test("runNext passes prior verify failure to agent on retry", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const plan = await state.createPlan({
+      branchName: "codex/current",
+      planTitle: "Current",
+      prompt: "Initial request",
+      reason: "test setup",
+    });
+    await writePlan(plan.plan);
+
+    const agent = new StubImplementerAgent({
+      sessionId: "session-1",
+      implementationMessage: "implemented",
+      reviewMessage: 'COMMIT_UNIT_READY title="Add model" summary="Looks good."',
+      review: {
+        status: "ready",
+        title: "Add model",
+        summary: "Looks good.",
+      },
+    });
+    const committer = new StubCommitter([
+      parseGitStatus(""),
+      parseGitStatus(" M .crack/plans/current/log.md\n"),
+    ]);
+    const branches = new StubBranchManager();
+
+    // "false" exits with code 1 on any POSIX system → always fails
+    const result = await new ImplementerRunner(state, agent, committer, branches).runNext({
+      planPath: plan.plan,
+      verify: true,
+      verifyCommands: ["false"],
+      maxFixAttempts: 1,
+    });
+
+    // verify fails twice (once before retry, once after) → needs_work
+    assert.equal(result.action, "needs_work");
+
+    // agent.implement was called twice: initial + one retry
+    assert.equal(agent.inputs.length, 2);
+
+    // first call has no priorFailure
+    assert.equal(agent.inputs[0].priorFailure, undefined);
+
+    // second call carries the failure context
+    const retryInput = agent.inputs[1];
+    assert.ok(retryInput.priorFailure, "retry call must include priorFailure");
+    assert.equal(retryInput.priorFailure.sessionId, "session-1");
+    assert.deepEqual(retryInput.priorFailure.commands, ["false"]);
+    assert.equal(retryInput.priorFailure.failedCommand, "false");
+    assert.ok(typeof retryInput.priorFailure.outputTail === "string");
+  });
+});
+
 async function withRepo(run: (root: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(path.join(tmpdir(), "crack-"));
 

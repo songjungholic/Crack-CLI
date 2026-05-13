@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { buildAgentRepairPrompt, parseJsonAgentObject, validateCommitUnitReview } from "./agent-protocol";
 import { withCodexCliDefaults } from "./codex-cli";
 import { runProcess } from "./process";
 
@@ -14,6 +15,12 @@ export type ImplementerAgentInput = {
   unitContent: string;
   previousCommit: string | null;
   gitStatus: string;
+  priorFailure?: {
+    commands: string[];
+    failedCommand: string;
+    outputTail: string;
+    sessionId: string;
+  };
 };
 
 export type CommitUnitReview =
@@ -53,23 +60,36 @@ export class CodexImplementerAgent implements ImplementerAgent {
   }
 
   async implement(input: ImplementerAgentInput): Promise<ImplementerAgentResult> {
-    const implementation = await this.runCodex(
-      [
-        "exec",
-        "--json",
-        "--cd",
-        input.repoRoot,
-        "--sandbox",
-        "workspace-write",
-        "--output-last-message",
-      ],
-      buildImplementationPrompt(input),
-      input.repoRoot,
-    );
-    const sessionId = parseSessionId(implementation.stdout);
+    let implementation: { stdout: string; finalMessage: string };
+    let sessionId: string;
 
-    if (!sessionId) {
-      throw new Error("Codex implementer did not report a session id");
+    if (input.priorFailure) {
+      implementation = await this.runCodex(
+        ["exec", "resume", "--json", "--output-last-message"],
+        buildRetryPrompt(input),
+        input.repoRoot,
+        input.priorFailure.sessionId,
+      );
+      sessionId = input.priorFailure.sessionId;
+    } else {
+      implementation = await this.runCodex(
+        [
+          "exec",
+          "--json",
+          "--cd",
+          input.repoRoot,
+          "--sandbox",
+          "workspace-write",
+          "--output-last-message",
+        ],
+        buildImplementationPrompt(input),
+        input.repoRoot,
+      );
+      const parsed = parseSessionId(implementation.stdout);
+      if (!parsed) {
+        throw new Error("Codex implementer did not report a session id");
+      }
+      sessionId = parsed;
     }
 
     const review = await this.runCodex(
@@ -84,12 +104,41 @@ export class CodexImplementerAgent implements ImplementerAgent {
       sessionId,
     );
 
+    const reviewDecision = await this.parseReviewWithRepair(input, review.finalMessage, sessionId);
+
     return {
       sessionId,
       implementationMessage: implementation.finalMessage,
       reviewMessage: review.finalMessage,
-      review: parseCommitUnitReview(review.finalMessage),
+      review: reviewDecision,
     };
+  }
+
+  private async parseReviewWithRepair(
+    input: ImplementerAgentInput,
+    finalMessage: string,
+    sessionId: string,
+  ): Promise<CommitUnitReview> {
+    try {
+      return parseCommitUnitReview(finalMessage);
+    } catch (error) {
+      const repaired = await this.runCodex(
+        [
+          "exec",
+          "resume",
+          "--json",
+          "--output-last-message",
+        ],
+        buildAgentRepairPrompt({
+          expectedType: "CommitUnitReview",
+          invalidOutput: finalMessage,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        input.repoRoot,
+        sessionId,
+      );
+      return parseCommitUnitReview(repaired.finalMessage);
+    }
   }
 
   private async runCodex(
@@ -158,13 +207,52 @@ export function buildReviewPrompt(input: ImplementerAgentInput): string {
     "Review the implementation for the current commit unit and make focused fixes if needed.",
     "Do not create a git commit; the orchestrator will commit after your review.",
     "",
-    "Return exactly one final line in one of these forms:",
+    "Prefer returning one JSON object matching one of these shapes:",
+    `{ "type": "commit_unit_ready", "title": "${input.unitTitle}", "summary": "...", "filesChanged": [] }`,
+    '{ "type": "commit_unit_needs_work", "reason": "...", "suggestedNextStep": "..." }',
+    "",
+    "Legacy one-line responses are still accepted:",
     `COMMIT_UNIT_READY title="${input.unitTitle}" summary="..."`,
     'COMMIT_UNIT_NEEDS_WORK reason="..."',
   ].join("\n");
 }
 
+export function buildRetryPrompt(input: ImplementerAgentInput): string {
+  const { priorFailure } = input;
+  if (!priorFailure) {
+    return buildImplementationPrompt(input);
+  }
+
+  return [
+    "Previous verify failed; here is the tail.",
+    "",
+    `Failed command: ${priorFailure.failedCommand}`,
+    "",
+    "Output tail:",
+    fence(priorFailure.outputTail),
+    "",
+    "Please fix the issues so the verify command passes.",
+  ].join("\n");
+}
+
 export function parseCommitUnitReview(text: string): CommitUnitReview {
+  const json = parseJsonAgentObject(text);
+  const result = json ? validateCommitUnitReview(json) : undefined;
+  if (result) {
+    if (result.type === "commit_unit_ready") {
+      return {
+        status: "ready",
+        title: result.title,
+        summary: result.summary,
+      };
+    }
+
+    return {
+      status: "needs_work",
+      reason: result.reason,
+    };
+  }
+
   const line = text
     .split(/\r?\n/)
     .map((value) => value.trim())

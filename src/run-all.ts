@@ -17,6 +17,11 @@ export type RunAllOptions = {
   branchMode?: OpenPullRequestOptions["branchMode"];
   merge?: boolean;
   targetBranch?: string;
+  verify?: boolean;
+  verifyCommands?: string[];
+  maxFixAttempts?: number;
+  lockMode?: OpenPullRequestOptions["lockMode"];
+  maxOpenPrs?: OpenPullRequestOptions["maxOpenPrs"];
 };
 
 export type RunAllResult =
@@ -105,6 +110,9 @@ export class RunAllRunner {
       const result = await this.implementer.runNext({
         planPath,
         receivedAt: options.receivedAt,
+        verify: options.verify,
+        verifyCommands: options.verifyCommands,
+        maxFixAttempts: options.maxFixAttempts,
       });
       steps.push(result);
       planPath = result.planPath;
@@ -131,6 +139,8 @@ export class RunAllRunner {
         planPath: result.planPath,
         receivedAt: options.receivedAt,
         branchMode: options.branchMode,
+        lockMode: options.lockMode,
+        maxOpenPrs: options.maxOpenPrs,
       });
 
       if (pullRequest.action === "opened") {
