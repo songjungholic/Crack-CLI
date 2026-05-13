@@ -1,5 +1,6 @@
 import { InboxDrainer } from "./inbox";
 import type { DrainInboxResult } from "./inbox";
+import { LockManager } from "./locks";
 import { runProcess } from "./process";
 import type { MarkdownState } from "./state";
 
@@ -88,33 +89,38 @@ export class PrCheckRunner {
   }
 
   async check(): Promise<PrCheckResult> {
-    const lockContent = await this.state.readPrLock();
-    if (!lockContent) {
+    const locks = await new LockManager(this.state).readActiveLocks();
+    if (locks.length === 0) {
       return { action: "no_lock", lockPath: this.state.prLockPath };
     }
 
-    const lock = parsePrLock(lockContent);
-    if (!lock) {
-      throw new Error(`Invalid PR lock: ${this.state.prLockPath}`);
-    }
+    let mergedLock: { path: string; branchName: string; prUrl: string } | null = null;
+    for (const lock of locks) {
+      const status = await this.checker.check(lock.prUrl);
+      if (status.state !== "merged") {
+        return {
+          action: "reviewing",
+          lockPath: lock.path,
+          branchName: lock.branchName,
+          prUrl: lock.prUrl,
+          state: status.state,
+        };
+      }
 
-    const status = await this.checker.check(lock.prUrl);
-    if (status.state !== "merged") {
-      return {
-        action: "reviewing",
-        lockPath: this.state.prLockPath,
+      await new LockManager(this.state).clearLock(lock.path);
+      mergedLock = {
+        path: lock.path,
         branchName: lock.branchName,
         prUrl: lock.prUrl,
-        state: status.state,
       };
     }
 
-    await this.state.clearPrLock();
     const drain = await this.drainer.drain();
+    const lock = mergedLock ?? locks[0];
 
     return {
       action: "merged",
-      lockPath: this.state.prLockPath,
+      lockPath: lock.path,
       branchName: lock.branchName,
       prUrl: lock.prUrl,
       drain,

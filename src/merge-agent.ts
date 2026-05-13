@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { buildAgentRepairPrompt, parseJsonAgentObject, validateMergeAgentResult } from "./agent-protocol";
 import { withCodexCliDefaults } from "./codex-cli";
 import { runProcess } from "./process";
 
@@ -48,7 +49,19 @@ export class CodexMergeAgent implements MergeAgent {
   async resolveConflicts(input: MergeAgentInput): Promise<MergeAgentResult> {
     const finalMessage = await this.runCodex(buildMergeAgentPrompt(input), input.repoRoot);
 
-    return parseMergeAgentResult(finalMessage);
+    try {
+      return parseMergeAgentResult(finalMessage);
+    } catch (error) {
+      const repaired = await this.runCodex(
+        buildAgentRepairPrompt({
+          expectedType: "MergeAgentResult",
+          invalidOutput: finalMessage,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        input.repoRoot,
+      );
+      return parseMergeAgentResult(repaired);
+    }
   }
 
   private async runCodex(prompt: string, repoRoot: string): Promise<string> {
@@ -98,7 +111,11 @@ export function buildMergeAgentPrompt(input: MergeAgentInput): string {
     "Only edit files that are necessary to resolve the active merge conflict.",
     "Use docs/workflow-design.md and the plan path as context only when needed.",
     "",
-    "When finished, return exactly one final line in one of these forms:",
+    "When finished, prefer returning one JSON object matching one of these shapes:",
+    '{ "type": "merge_ready", "summary": "..." }',
+    '{ "type": "merge_needs_work", "reason": "..." }',
+    "",
+    "Legacy one-line responses are still accepted:",
     'MERGE_READY summary="..."',
     'MERGE_NEEDS_WORK reason="..."',
     "",
@@ -118,6 +135,14 @@ export function buildMergeAgentPrompt(input: MergeAgentInput): string {
 }
 
 export function parseMergeAgentResult(text: string): MergeAgentResult {
+  const json = parseJsonAgentObject(text);
+  const result = json ? validateMergeAgentResult(json) : undefined;
+  if (result) {
+    return result.type === "merge_ready"
+      ? { status: "ready", summary: result.summary }
+      : { status: "needs_work", reason: result.reason };
+  }
+
   const line = lastMergeDecisionLine(text);
 
   if (line.startsWith("MERGE_READY ")) {
