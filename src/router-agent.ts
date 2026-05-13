@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { buildAgentRepairPrompt, parseJsonAgentObject, validateRouterDecision } from "./agent-protocol";
 import { withCodexCliDefaults } from "./codex-cli";
 import { runProcess } from "./process";
 import type { ActivePlan } from "./state";
@@ -52,7 +53,19 @@ export class CodexRouterAgent implements RouterAgent {
     const prompt = buildRouterPrompt(input);
     const finalMessage = await this.runCodex(prompt, input.repoRoot);
 
-    return parseRouteDecision(finalMessage);
+    try {
+      return parseRouteDecision(finalMessage);
+    } catch (error) {
+      const repaired = await this.runCodex(
+        buildAgentRepairPrompt({
+          expectedType: "RouterDecision",
+          invalidOutput: finalMessage,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        input.repoRoot,
+      );
+      return parseRouteDecision(repaired);
+    }
   }
 
   private async runCodex(prompt: string, repoRoot: string): Promise<string> {
@@ -92,6 +105,24 @@ export class CodexRouterAgent implements RouterAgent {
 }
 
 export function parseRouteDecision(text: string): RouterAgentDecision {
+  const json = parseJsonAgentObject(text);
+  const decision = json ? validateRouterDecision(json) : undefined;
+  if (decision) {
+    if (decision.type === "router_existing_plan") {
+      return { action: "existing_plan", planPath: decision.planPath, reason: decision.reason };
+    }
+    if (decision.type === "router_new_plan") {
+      return {
+        action: "new_plan",
+        branchName: decision.branchName,
+        planTitle: decision.planTitle,
+        reason: decision.reason,
+      };
+    }
+
+    return { action: "pause_for_pr_review", reason: decision.reason };
+  }
+
   const line = routeLine(text);
   const match = line.match(/^ROUTE\s+(\S+)(?:\s+(.*))?$/);
 
@@ -138,7 +169,12 @@ export function buildRouterPrompt(input: RouterAgentInput): string {
     "- If the request strongly depends on an active plan, route it to that plan.",
     "- Otherwise create a new plan.",
     "",
-    "Return exactly one line in one of these forms:",
+    "Prefer returning one JSON object matching one of these shapes:",
+    '{ "type": "router_existing_plan", "planPath": ".crack/plans/<name>/plan.md", "reason": "..." }',
+    '{ "type": "router_new_plan", "branchName": "codex/<name>", "planTitle": "...", "reason": "..." }',
+    '{ "type": "router_pause_for_pr_review", "reason": "..." }',
+    "",
+    "Legacy one-line responses are still accepted:",
     'ROUTE existing_plan planPath=".crack/plans/<name>/plan.md" reason="..."',
     'ROUTE new_plan branchName="codex/<name>" planTitle="..." reason="..."',
     'ROUTE pause_for_pr_review reason="..."',
