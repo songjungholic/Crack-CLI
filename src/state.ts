@@ -2,6 +2,8 @@ import { existsSync } from "node:fs";
 import { appendFile, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { createPlanState, writePlanStateContent } from "./plan-state";
+
 export type PlanPaths = {
   directory: string;
   plan: string;
@@ -211,7 +213,11 @@ export class MarkdownState {
     }
 
     await mkdir(paths.directory, { recursive: true });
-    await writeFile(paths.plan, planTemplate(planTitle, branchName, options.prompt, options.reason), "utf8");
+    await writeFile(
+      paths.plan,
+      planTemplate(planTitle, branchName, options.prompt, options.reason, options.receivedAt ?? timestamp()),
+      "utf8",
+    );
     await writeFile(paths.queue, "# Queue\n\n", "utf8");
     await writeFile(paths.log, logTemplate(branchName, options.reason, options.receivedAt ?? timestamp()), "utf8");
 
@@ -382,8 +388,8 @@ function trimOuterEmptyLines(lines: string[]): string[] {
   return lines.slice(start, end);
 }
 
-function planTemplate(title: string, branchName: string, prompt: string, reason: string): string {
-  return [
+function planTemplate(title: string, branchName: string, prompt: string, reason: string, createdAt: string): string {
+  const body = [
     `# Plan: ${title}`,
     "",
     `Branch: ${branchName}`,
@@ -401,6 +407,14 @@ function planTemplate(title: string, branchName: string, prompt: string, reason:
     reason.trim(),
     "",
   ].join("\n");
+  const state = createPlanState({
+    id: planDirectoryName(branchName),
+    title,
+    branch: branchName,
+    createdAt,
+  });
+
+  return writePlanStateContent(state, body);
 }
 
 function logTemplate(branchName: string, reason: string, receivedAt: string): string {
