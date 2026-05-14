@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { buildAgentRepairPrompt, parseJsonAgentObject, validatePlannerResult } from "./agent-protocol";
 import { withCodexCliDefaults } from "./codex-cli";
+import type { PlanningPolicy } from "./planning-guards";
 import { runProcess } from "./process";
 
 export type PlannerAgentInput = {
@@ -15,6 +16,7 @@ export type PlannerAgentInput = {
   logPath: string;
   prompt: string;
   reason: string;
+  planning?: PlanningPolicy;
 };
 
 export type PlannerAgentResult = {
@@ -116,6 +118,12 @@ export function buildPlannerPrompt(input: PlannerAgentInput, planContent = ""): 
     "- Split the work into clear commit-sized units.",
     "- Keep each unit concrete enough for a fresh Codex session to implement later.",
     "- Avoid overengineering; prefer clean, simple, readable steps.",
+    ...(input.planning
+      ? [
+          `- Keep the plan to at most ${input.planning.maxUnits} commit units unless unavoidable.`,
+          `- Keep each commit unit body under ${input.planning.maxUnitBodyChars} characters unless unavoidable.`,
+        ]
+      : []),
     "",
     "When the plan is written, prefer returning this JSON object:",
     `{ "type": "plan_written", "path": "${planPath}", "summary": "..." }`,

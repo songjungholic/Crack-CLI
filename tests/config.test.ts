@@ -15,6 +15,46 @@ test("loadConfig returns conservative defaults when no config exists", async () 
     assert.equal(config.verify.enabled, false);
     assert.equal(config.concurrency.mode, "single-worktree");
     assert.equal(config.locks.mode, "conservative");
+    assert.equal(config.memory.enabled, true);
+    assert.equal(config.memory.eviction, "priority");
+    assert.equal(typeof config.memory.maxPromptChars, "number");
+    assert.equal(typeof config.planning.maxUnitBodyChars, "number");
+    assert.equal(typeof config.planning.maxUnits, "number");
+    assert.equal(config.planning.warnOnly, true);
+    assert.equal(config.state.schemaVersion, 2);
+    assert.equal(typeof config.state.handoffSizeWarnChars, "number");
+  });
+});
+
+test("loadConfig reads memory and planning sections", async () => {
+  await withTempDir(async (root) => {
+    await mkdir(path.join(root, ".crack"), { recursive: true });
+    await writeFile(
+      path.join(root, ".crack", "config.yaml"),
+      [
+        "memory:",
+        "  enabled: false",
+        "  max_prompt_chars: 12345",
+        "  eviction: fifo",
+        "planning:",
+        "  max_unit_body_chars: 1234",
+        "  max_units: 12",
+        "  warn_only: false",
+        "state:",
+        "  handoff_size_warn_chars: 4321",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const config = await loadConfig(root);
+
+    assert.equal(config.memory.enabled, false);
+    assert.equal(config.memory.maxPromptChars, 12345);
+    assert.equal(config.memory.eviction, "fifo");
+    assert.equal(config.planning.maxUnitBodyChars, 1234);
+    assert.equal(config.planning.maxUnits, 12);
+    assert.equal(config.planning.warnOnly, false);
+    assert.equal(config.state.handoffSizeWarnChars, 4321);
   });
 });
 

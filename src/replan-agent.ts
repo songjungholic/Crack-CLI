@@ -4,6 +4,12 @@ import path from "node:path";
 
 import { parseJsonAgentObject, validatePlannerResult } from "./agent-protocol";
 import { withCodexCliDefaults } from "./codex-cli";
+import {
+  DEFAULT_MEMORY_MAX_PROMPT_CHARS,
+  renderCompletedHandoffs,
+} from "./memory-prompt";
+import type { CompletedUnitMemory, MemoryEvictionMode } from "./memory-prompt";
+import type { PlanningPolicy } from "./planning-guards";
 import { runProcess } from "./process";
 
 export type ReplanAgentInput = {
@@ -14,6 +20,10 @@ export type ReplanAgentInput = {
   planContent: string;
   queueContent: string;
   completedUnitNumbers: number[];
+  completedHandoffs?: CompletedUnitMemory[];
+  memoryMaxChars?: number;
+  memoryEviction?: MemoryEvictionMode;
+  planning?: PlanningPolicy;
 };
 
 export type ReplanAgentResult = {
@@ -87,10 +97,17 @@ export function buildReplanPrompt(input: ReplanAgentInput): string {
   const planPath = relativePath(input.repoRoot, input.planPath);
   const queuePath = relativePath(input.repoRoot, input.queuePath);
 
-  return [
+  const sections: string[] = [
     "You are the replan agent for Crack CLI.",
     "Update only pending/future commit units in the plan to incorporate queued requests.",
     "Do not edit completed commit units. Do not edit source code.",
+    "Do not modify any completed unit's handoff (read-only).",
+    ...(input.planning
+      ? [
+          `Keep the final plan to at most ${input.planning.maxUnits} commit units unless unavoidable.`,
+          `Keep each commit unit body under ${input.planning.maxUnitBodyChars} characters unless unavoidable.`,
+        ]
+      : []),
     "",
     `Completed unit numbers that must remain unchanged: ${input.completedUnitNumbers.join(", ") || "none"}`,
     `Plan path: ${planPath}`,
@@ -101,12 +118,36 @@ export function buildReplanPrompt(input: ReplanAgentInput): string {
     "",
     "Legacy one-line response is also accepted:",
     `PLAN_WRITTEN path="${planPath}"`,
+  ];
+
+  const handoffSection = buildReplanCompletedHandoffsSection(input);
+  if (handoffSection) {
+    sections.push("", handoffSection);
+  }
+
+  sections.push("", "Current plan.md:", fence(input.planContent), "", "queue.md:", fence(input.queueContent));
+
+  return sections.join("\n");
+}
+
+export function buildReplanCompletedHandoffsSection(input: ReplanAgentInput): string {
+  if (!input.completedHandoffs || input.completedHandoffs.length === 0) {
+    return "";
+  }
+
+  const rendered = renderCompletedHandoffs(input.completedHandoffs, {
+    maxChars: input.memoryMaxChars ?? DEFAULT_MEMORY_MAX_PROMPT_CHARS,
+    eviction: input.memoryEviction,
+  });
+  if (!rendered.text.trim()) {
+    return "";
+  }
+
+  return [
+    "# Completed unit handoffs (read-only)",
+    "These reflect the work that has already shipped. Use them to keep pending units consistent. Never modify completed unit fields, including their handoff.",
     "",
-    "Current plan.md:",
-    fence(input.planContent),
-    "",
-    "queue.md:",
-    fence(input.queueContent),
+    rendered.text,
   ].join("\n");
 }
 

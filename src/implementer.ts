@@ -4,8 +4,16 @@ import { readFile } from "node:fs/promises";
 import { changedPathsSince, dirtyPaths, GitCliBranchManager, GitCliCommitter } from "./git";
 import type { BranchManager, Committer } from "./git";
 import { CodexImplementerAgent } from "./implementer-agent";
-import type { ImplementerAgent } from "./implementer-agent";
-import { loadPlanState, markUnitStatus, nextPendingUnit, writePlanState } from "./plan-state";
+import type { ImplementerAgent, ImplementerAgentMemory } from "./implementer-agent";
+import type { CompletedUnitMemory, MemoryEvictionMode } from "./memory-prompt";
+import {
+  emptyHandoff,
+  loadPlanState,
+  markUnitStatus,
+  nextPendingUnit,
+  writePlanState,
+} from "./plan-state";
+import type { CommitUnitState, HandoffState, PlanState } from "./plan-state";
 import { MarkdownState } from "./state";
 import type { PlanPaths } from "./state";
 import { runVerifyCommands, verifyOutputTail } from "./verify";
@@ -24,6 +32,9 @@ export type RunNextOptions = {
   verify?: boolean;
   verifyCommands?: string[];
   maxFixAttempts?: number;
+  memoryEnabled?: boolean;
+  memoryMaxChars?: number;
+  memoryEviction?: MemoryEvictionMode;
 };
 
 export type RunNextResult =
@@ -118,6 +129,7 @@ export class ImplementerRunner {
 
     const beforeStatus = await this.committer.status();
     const previousCommit = await this.committer.headSummary();
+    const memory = buildImplementerMemory(currentPlanState, unit.number, options);
     let implementation = await this.agent.implement({
       repoRoot: this.executionRoot,
       planPath: selectedPlan.paths.plan,
@@ -127,11 +139,13 @@ export class ImplementerRunner {
       unitContent: unit.content,
       previousCommit,
       gitStatus: beforeStatus.raw,
+      memory,
     });
 
     if (implementation.review.status === "needs_work") {
       currentPlanState = markUnitStatus(currentPlanState, unit.number, "needs_work", {
         reason: implementation.review.reason,
+        handoff: implementation.review.handoff,
         now: options.receivedAt,
       });
       await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
@@ -166,6 +180,7 @@ export class ImplementerRunner {
         if (fixAttempts >= maxFixAttempts) {
           currentPlanState = markUnitStatus(currentPlanState, unit.number, "needs_work", {
             reason: verifyResult.summary,
+            handoff: implementation.review.handoff,
             now: options.receivedAt,
           });
           await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
@@ -192,6 +207,7 @@ export class ImplementerRunner {
           unitContent: unit.content,
           previousCommit,
           gitStatus: beforeStatus.raw,
+          memory,
           priorFailure: {
             commands: verifyCommands,
             failedCommand: verifyResult.failedCommand.command,
@@ -203,6 +219,7 @@ export class ImplementerRunner {
         if (implementation.review.status === "needs_work") {
           currentPlanState = markUnitStatus(currentPlanState, unit.number, "needs_work", {
             reason: implementation.review.reason,
+            handoff: implementation.review.handoff,
             now: options.receivedAt,
           });
           await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
@@ -243,6 +260,7 @@ export class ImplementerRunner {
       );
       currentPlanState = markUnitStatus(currentPlanState, unit.number, "skipped", {
         reason: message,
+        handoff: implementation.review.handoff,
         now: options.receivedAt,
       });
       await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
@@ -270,6 +288,7 @@ export class ImplementerRunner {
     );
     currentPlanState = markUnitStatus(currentPlanState, unit.number, "done", {
       commit: commitHash,
+      handoff: handoffWithChangedFiles(implementation.review.handoff, pathsToCommit),
       now: options.receivedAt,
     });
     await writePlanState(selectedPlan.paths.plan, currentPlanState, loadedPlanState.body);
@@ -409,4 +428,65 @@ async function readSelectedPlan(paths: PlanPaths): Promise<SelectedPlan> {
 function normalizeCommitMessage(title: string, unitNumber: number): string {
   const firstLine = title.trim().split(/\r?\n/)[0]?.trim();
   return (firstLine || `Commit unit ${unitNumber}`).slice(0, 120);
+}
+
+function handoffWithChangedFiles(
+  source: HandoffState | null | undefined,
+  changedFiles: string[],
+): HandoffState {
+  const normalized: HandoffState = source ? { ...source } : emptyHandoff();
+  normalized.changedFiles = changedFiles.slice();
+  return normalized;
+}
+
+export function collectCompletedHandoffs(state: PlanState): CompletedUnitMemory[] {
+  return state.units
+    .filter((unit) =>
+      (unit.status === "done" || unit.status === "skipped") && unit.handoff !== null,
+    )
+    .map((unit) => ({
+      unitId: unit.id,
+      unitTitle: unit.title,
+      commit: unit.commit ?? null,
+      handoff: unit.handoff as HandoffState,
+    }));
+}
+
+export function findPreviousAttempt(state: PlanState, unitId: number): {
+  handoff: HandoffState | null;
+  attempt: number;
+} {
+  const unit = state.units.find((entry: CommitUnitState) => entry.id === unitId);
+  if (!unit) {
+    return { handoff: null, attempt: 0 };
+  }
+
+  return {
+    handoff: unit.handoff ?? null,
+    attempt: unit.attempt ?? 0,
+  };
+}
+
+function buildImplementerMemory(
+  state: PlanState,
+  unitId: number,
+  options: RunNextOptions,
+): ImplementerAgentMemory | undefined {
+  if (options.memoryEnabled === false) {
+    return undefined;
+  }
+
+  const completed = collectCompletedHandoffs(state);
+  const previous = findPreviousAttempt(state, unitId);
+  if (completed.length === 0 && !previous.handoff) {
+    return undefined;
+  }
+
+  return {
+    completedHandoffs: completed,
+    previousAttemptHandoff: previous.handoff,
+    previousAttemptCount: previous.attempt,
+    maxChars: options.memoryMaxChars,
+    eviction: options.memoryEviction,
+  };
 }

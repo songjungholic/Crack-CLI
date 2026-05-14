@@ -86,6 +86,7 @@ async function run(argv: string[]): Promise<CommandResult> {
       config.branchPrefix,
       config.locks.mode,
       config.locks.maxOpenPrs,
+      config.planning,
     ).route(prompt, {
       planPath: stringFlag(args, "plan"),
       branchName: stringFlag(args, "branch"),
@@ -115,6 +116,7 @@ async function run(argv: string[]): Promise<CommandResult> {
     const branchMode = parseBranchMode(args, config.branchMode);
     const planPath = stringFlag(args, "plan");
     const executionRoot = await executionRootForPlan(state, config.concurrency.mode, planPath);
+    const memoryEnabled = !args.flags.has("no-memory") && config.memory.enabled;
     const result = await new ImplementerRunner(
       state,
       new CodexImplementerAgent(config.agent),
@@ -126,6 +128,9 @@ async function run(argv: string[]): Promise<CommandResult> {
       verify: args.flags.has("verify") || config.verify.enabled,
       verifyCommands: config.verify.commands,
       maxFixAttempts: config.verify.maxFixAttempts,
+      memoryEnabled,
+      memoryMaxChars: config.memory.maxPromptChars,
+      memoryEviction: config.memory.eviction,
     });
 
     if (result.action === "committed" || result.action === "skipped") {
@@ -180,6 +185,9 @@ async function run(argv: string[]): Promise<CommandResult> {
       maxFixAttempts: config.verify.maxFixAttempts,
       lockMode: config.locks.mode,
       maxOpenPrs: config.locks.maxOpenPrs,
+      memoryEnabled: !args.flags.has("no-memory") && config.memory.enabled,
+      memoryMaxChars: config.memory.maxPromptChars,
+      memoryEviction: config.memory.eviction,
     });
 
     return {
@@ -191,6 +199,10 @@ async function run(argv: string[]): Promise<CommandResult> {
   if (args.command === "replan") {
     const result = await new ReplanRunner(state, new CodexReplanAgent(config.agent)).replan({
       planPath: requiredStringFlag(args, "plan"),
+      memoryEnabled: !args.flags.has("no-memory") && config.memory.enabled,
+      memoryMaxChars: config.memory.maxPromptChars,
+      memoryEviction: config.memory.eviction,
+      planningPolicy: config.planning,
     });
 
     return { status: 0, message: result.message };
@@ -283,9 +295,15 @@ async function run(argv: string[]): Promise<CommandResult> {
   }
 
   if (args.command === "dashboard") {
+    const dashboardOptions = {
+      handoffSizeWarnChars: config.state.handoffSizeWarnChars,
+      planningPolicy: config.planning,
+    };
+
     if (args.flags.has("watch")) {
       const watch = args.flags.has("json") ? watchDashboardJson : watchDashboard;
       await watch(state, {
+        ...dashboardOptions,
         intervalSeconds: parseDashboardWatchInterval(args.flags.get("interval")),
       });
     }
@@ -294,7 +312,7 @@ async function run(argv: string[]): Promise<CommandResult> {
       throw new Error("--interval can only be used with --watch");
     }
 
-    const snapshot = await readDashboardSnapshot(state);
+    const snapshot = await readDashboardSnapshot(state, dashboardOptions);
     return { status: 0, message: args.flags.has("json") ? JSON.stringify(snapshot, null, 2) : renderDashboard(snapshot) };
   }
 
@@ -441,9 +459,9 @@ function helpText(): string {
     "  init",
     "  submit <prompt> [--plan <path>] [--branch <name>] [--title <title>] [--reason <text>]",
     "  route <prompt> [--plan <path>] [--branch <name>] [--title <title>] [--reason <text>]",
-    "  run-next [--plan <path>] [--branch-mode local|remote] [--remote] [--verify]",
-    "  run-all [--plan <path>] [--merge] [--target <branch>] [--branch-mode local|remote] [--remote] [--verify]",
-    "  replan --plan <path>",
+    "  run-next [--plan <path>] [--branch-mode local|remote] [--remote] [--verify] [--no-memory]",
+    "  run-all [--plan <path>] [--merge] [--target <branch>] [--branch-mode local|remote] [--remote] [--verify] [--no-memory]",
+    "  replan --plan <path> [--no-memory]",
     "  retry-unit --plan <path> --unit <number>",
     "  skip-unit --plan <path> --unit <number> --reason <text>",
     "  mark-unit-done --plan <path> --unit <number> --commit <sha>",

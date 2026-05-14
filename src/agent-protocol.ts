@@ -29,18 +29,23 @@ export type PlannerResult = {
   confidence?: number;
 };
 
+import { normalizeHandoff } from "./plan-state";
+import type { HandoffState } from "./plan-state";
+
 export type CommitUnitReview =
   | {
       type: "commit_unit_ready";
       title: string;
       summary: string;
       filesChanged?: string[];
+      handoff: HandoffState | null;
       warnings?: string[];
       confidence?: number;
     }
   | {
       type: "commit_unit_needs_work";
       reason: string;
+      handoff: HandoffState | null;
       suggestedNextStep?: string;
       warnings?: string[];
       confidence?: number;
@@ -115,24 +120,51 @@ export function validatePlannerResult(value: Record<string, unknown>): PlannerRe
 export function validateCommitUnitReview(value: Record<string, unknown>): CommitUnitReview | undefined {
   const type = stringValue(value.type);
   if (type === "commit_unit_ready") {
+    const summary = stringValue(value.summary) ?? "Ready to commit.";
+    const handoff = extractHandoff(value, { fallbackSummary: summary });
     return {
       type,
       title: stringValue(value.title) ?? "Commit unit ready",
-      summary: stringValue(value.summary) ?? "Ready to commit.",
+      summary,
       filesChanged: stringArrayValue(value.filesChanged) ?? stringArrayValue(value.files_changed),
+      handoff,
       ...metadata(value),
     };
   }
   if (type === "commit_unit_needs_work") {
+    const handoff = extractHandoff(value, {});
     return {
       type,
       reason: stringValue(value.reason) ?? "Implementer requested more work.",
+      handoff,
       suggestedNextStep: stringValue(value.suggestedNextStep) ?? stringValue(value.suggested_next_step),
       ...metadata(value),
     };
   }
 
   return undefined;
+}
+
+function extractHandoff(
+  value: Record<string, unknown>,
+  options: { fallbackSummary?: string },
+): HandoffState | null {
+  const raw = value.handoff;
+  if (raw !== undefined && raw !== null) {
+    const parsed = normalizeHandoff(raw);
+    if (parsed) {
+      return parsed;
+    }
+  }
+
+  if (options.fallbackSummary) {
+    const fallback = normalizeHandoff({ summary: options.fallbackSummary });
+    if (fallback) {
+      return fallback;
+    }
+  }
+
+  return null;
 }
 
 export function validateMergeAgentResult(value: Record<string, unknown>): MergeAgentResult | undefined {

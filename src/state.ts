@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { appendFile, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -96,10 +96,27 @@ export class MarkdownState {
 
   async initialize(): Promise<void> {
     await mkdir(this.plansDir, { recursive: true });
+    await this.ensureStateIgnored();
 
     if (!existsSync(this.inboxPath)) {
       await writeFile(this.inboxPath, "# Inbox\n\n", "utf8");
     }
+  }
+
+  private async ensureStateIgnored(): Promise<void> {
+    const gitInfoExclude = await gitInfoExcludePath(this.repoRoot);
+    if (!gitInfoExclude) {
+      return;
+    }
+
+    const existing = existsSync(gitInfoExclude) ? await readFile(gitInfoExclude, "utf8") : "";
+    if (existing.split(/\r?\n/).some((line) => line.trim() === ".crack/" || line.trim() === ".crack")) {
+      return;
+    }
+
+    await mkdir(path.dirname(gitInfoExclude), { recursive: true });
+    const prefix = existing && !existing.endsWith("\n") ? "\n" : "";
+    await appendFile(gitInfoExclude, `${prefix}.crack/\n`, "utf8");
   }
 
   async readPrLock(): Promise<string | null> {
@@ -432,4 +449,34 @@ function logTemplate(branchName: string, reason: string, receivedAt: string): st
 function branchNameFromPlan(content: string): string | undefined {
   const match = content.match(/^Branch:\s*(.+)\s*$/m);
   return match?.[1]?.trim() || undefined;
+}
+
+async function gitInfoExcludePath(repoRoot: string): Promise<string | null> {
+  const gitPath = path.join(repoRoot, ".git");
+  if (!existsSync(gitPath)) {
+    return null;
+  }
+
+  if (!isGitFile(gitPath)) {
+    return path.join(gitPath, "info", "exclude");
+  }
+
+  const content = await readFile(gitPath, "utf8").catch(() => "");
+  const match = content.match(/^gitdir:\s*(.+)\s*$/i);
+  if (!match) {
+    return null;
+  }
+
+  const gitDir = path.isAbsolute(match[1])
+    ? match[1]
+    : path.resolve(repoRoot, match[1]);
+  return path.join(gitDir, "info", "exclude");
+}
+
+function isGitFile(gitPath: string): boolean {
+  try {
+    return statSync(gitPath).isFile();
+  } catch {
+    return false;
+  }
 }

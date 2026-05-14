@@ -4,7 +4,27 @@ import path from "node:path";
 
 import { buildAgentRepairPrompt, parseJsonAgentObject, validateCommitUnitReview } from "./agent-protocol";
 import { withCodexCliDefaults } from "./codex-cli";
+import {
+  DEFAULT_MEMORY_MAX_PROMPT_CHARS,
+  renderCompletedHandoffs,
+  renderPreviousAttemptRisks,
+} from "./memory-prompt";
+import type {
+  CompletedUnitMemory,
+  MemoryEvictionMode,
+  MemoryRenderResult,
+} from "./memory-prompt";
+import type { HandoffState } from "./plan-state";
+import { normalizeHandoff } from "./plan-state";
 import { runProcess } from "./process";
+
+export type ImplementerAgentMemory = {
+  completedHandoffs: CompletedUnitMemory[];
+  previousAttemptHandoff: HandoffState | null;
+  previousAttemptCount: number;
+  maxChars?: number;
+  eviction?: MemoryEvictionMode;
+};
 
 export type ImplementerAgentInput = {
   repoRoot: string;
@@ -15,6 +35,7 @@ export type ImplementerAgentInput = {
   unitContent: string;
   previousCommit: string | null;
   gitStatus: string;
+  memory?: ImplementerAgentMemory;
   priorFailure?: {
     commands: string[];
     failedCommand: string;
@@ -28,10 +49,12 @@ export type CommitUnitReview =
       status: "ready";
       title: string;
       summary: string;
+      handoff: HandoffState | null;
     }
   | {
       status: "needs_work";
       reason: string;
+      handoff: HandoffState | null;
     };
 
 export type ImplementerAgentResult = {
@@ -180,7 +203,7 @@ export class CodexImplementerAgent implements ImplementerAgent {
 export function buildImplementationPrompt(input: ImplementerAgentInput): string {
   const planPath = relativePath(input.repoRoot, input.planPath);
 
-  return [
+  const sections: string[] = [
     `docs/workflow-design.md와 ${planPath}를 읽고 ${input.unitNumber}번째 커밋 단위까지만 구현해줘.`,
     "",
     "You are Agent 2: Implementer for the Codex workflow orchestrator.",
@@ -194,10 +217,68 @@ export function buildImplementationPrompt(input: ImplementerAgentInput): string 
     "",
     "Git status before this unit:",
     input.gitStatus.trim() ? fence(input.gitStatus) : "Clean",
+  ];
+
+  const memorySection = buildCompletedHandoffsSection(input.memory);
+  if (memorySection) {
+    sections.push("", memorySection);
+  }
+
+  const previousAttemptSection = buildPreviousAttemptSection(input.memory);
+  if (previousAttemptSection) {
+    sections.push("", previousAttemptSection);
+  }
+
+  sections.push("", "Full plan.md:", fence(input.planContent));
+
+  return sections.join("\n");
+}
+
+export function buildCompletedHandoffsSection(memory: ImplementerAgentMemory | undefined): string {
+  if (!memory || memory.completedHandoffs.length === 0) {
+    return "";
+  }
+
+  const rendered = renderCompletedMemory(memory);
+  if (!rendered.text.trim()) {
+    return "";
+  }
+
+  const evictionNote = rendered.evictions.length > 0
+    ? ` (evicted ${rendered.evictions.length} field${rendered.evictions.length === 1 ? "" : "s"} to fit budget)`
+    : "";
+
+  return [
+    `# Completed unit handoffs${evictionNote}`,
+    "Use these as read-only context for the unit you are about to implement. Do not modify completed units.",
     "",
-    "Full plan.md:",
-    fence(input.planContent),
+    rendered.text,
   ].join("\n");
+}
+
+export function buildPreviousAttemptSection(memory: ImplementerAgentMemory | undefined): string {
+  if (!memory || !memory.previousAttemptHandoff) {
+    return "";
+  }
+
+  const body = renderPreviousAttemptRisks(memory.previousAttemptHandoff);
+  if (!body) {
+    return "";
+  }
+
+  return [
+    `# Previous attempt risks (this unit, attempt ${memory.previousAttemptCount})`,
+    "Risks and follow-ups recorded during a previous attempt at this unit.",
+    "",
+    body,
+  ].join("\n");
+}
+
+function renderCompletedMemory(memory: ImplementerAgentMemory): MemoryRenderResult {
+  return renderCompletedHandoffs(memory.completedHandoffs, {
+    maxChars: memory.maxChars ?? DEFAULT_MEMORY_MAX_PROMPT_CHARS,
+    eviction: memory.eviction,
+  });
 }
 
 export function buildReviewPrompt(input: ImplementerAgentInput): string {
@@ -247,12 +328,14 @@ export function parseCommitUnitReview(text: string): CommitUnitReview {
         status: "ready",
         title: result.title,
         summary: result.summary,
+        handoff: result.handoff,
       };
     }
 
     return {
       status: "needs_work",
       reason: result.reason,
+      handoff: result.handoff,
     };
   }
 
@@ -267,10 +350,12 @@ export function parseCommitUnitReview(text: string): CommitUnitReview {
 
   if (line.startsWith("COMMIT_UNIT_READY ")) {
     const values = parseKeyValues(line.slice("COMMIT_UNIT_READY ".length));
+    const summary = values.get("summary") ?? "Ready to commit.";
     return {
       status: "ready",
       title: values.get("title") ?? "Commit unit ready",
-      summary: values.get("summary") ?? "Ready to commit.",
+      summary,
+      handoff: normalizeHandoff({ summary }),
     };
   }
 
@@ -279,6 +364,7 @@ export function parseCommitUnitReview(text: string): CommitUnitReview {
     return {
       status: "needs_work",
       reason: values.get("reason") ?? "Implementer requested more work.",
+      handoff: null,
     };
   }
 

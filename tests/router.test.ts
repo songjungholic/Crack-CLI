@@ -56,6 +56,31 @@ test("route derives a git-safe branch name from prompt punctuation", async () =>
   });
 });
 
+test("route fails loudly when planner output violates hard planning limits", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const planner = new OversizedPlannerAgent();
+    const branches = new StubBranchManager();
+
+    await assert.rejects(
+      new Router(
+        state,
+        new UnusedRouterAgent(),
+        planner,
+        branches,
+        "codex/",
+        "conservative",
+        1,
+        { maxUnitBodyChars: 40, maxUnits: 1, warnOnly: false },
+      ).route("Add oversized plan", {
+        branchName: "codex/oversized",
+        planTitle: "Oversized",
+      }),
+      /Planning guard failed/,
+    );
+  });
+});
+
 test("route appends to inbox while PR lock exists", async () => {
   await withRepo(async (root) => {
     const state = new MarkdownState(root);
@@ -233,6 +258,34 @@ class StubPlannerAgent implements PlannerAgent {
         "## Commit Units",
         "",
         "### Commit 1: Planned by stub planner",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    return {
+      path: path.relative(input.repoRoot, input.planPath),
+      finalMessage: `PLAN_WRITTEN path="${path.relative(input.repoRoot, input.planPath)}"`,
+    };
+  }
+}
+
+class OversizedPlannerAgent implements PlannerAgent {
+  async writePlan(input: PlannerAgentInput): Promise<PlannerAgentResult> {
+    await writeFile(
+      input.planPath,
+      [
+        `# Plan: ${input.planTitle}`,
+        "",
+        `Branch: ${input.branchName}`,
+        "",
+        "### Commit 1: Oversized",
+        "",
+        "x".repeat(100),
+        "",
+        "### Commit 2: Extra",
+        "",
+        "small",
         "",
       ].join("\n"),
       "utf8",

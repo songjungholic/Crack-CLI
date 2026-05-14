@@ -100,11 +100,12 @@ Crack uses `.crack/` as the source of truth:
 
 ## Command Reference
 
-- `crack init`: create `.crack/` state files without overwriting an existing inbox.
+- `crack init`: create `.crack/` state files without overwriting an existing inbox, and add `.crack/` to repo-local `.git/info/exclude` so Crack state does not dirty the worktree.
 - `crack submit <prompt>` or `crack route <prompt>`: route a request. Options: `--plan <path>`, `--branch <name>`, `--title <title>`, `--reason <text>`.
 - `crack dashboard [--watch] [--interval <seconds>]`: read-only state view. `--interval` only works with `--watch`.
-- `crack run-next [--plan <path>] [--branch-mode local|remote] [--remote]`: run the next commit unit and commit produced changes.
-- `crack run-all [--plan <path>] [--branch-mode local|remote] [--remote]`: run all remaining units, stopping on `needs_work`.
+- `crack run-next [--plan <path>] [--branch-mode local|remote] [--remote] [--verify] [--no-memory]`: run the next commit unit and commit produced changes. `--verify` runs configured verify commands before the commit; `--no-memory` disables completed-unit handoff injection for this invocation.
+- `crack run-all [--plan <path>] [--branch-mode local|remote] [--remote] [--verify] [--no-memory]`: run all remaining units, stopping on `needs_work`.
+- `crack replan --plan <path> [--no-memory]`: fold queued requests in `queue.md` into pending commit units; completed units and their handoff/attempt are immutable and the CLI will restore `plan.md` if the agent modifies them.
 - `crack open-pr [--plan <path>] [--branch-mode local|remote] [--remote]`: open the PR stage; default branch mode is `remote`.
 - `crack merge [--plan <path>] [--target <branch>] [--branch-mode local|remote] [--remote]`: merge a complete plan branch; default target is `main`.
 - `crack pr-check`: inspect the active PR lock. If the PR is merged, clear the lock and drain inbox requests.
@@ -125,6 +126,8 @@ All commands accept `--root <path>`.
 - If `pr-check` reports a PR is still open or closed but not merged, keep the lock and leave inbox requests queued.
 - After manually clearing a lock, run `crack drain` only if the user wants queued inbox requests routed now.
 - Treat `.crack/plan.md`, `queue.md`, `log.md`, and `inbox.md` as user-readable state. Preserve readability and avoid unnecessary manual edits.
+- Leave context memory on by default. Only pass `--no-memory` (or set `memory.enabled: false`) when the agent context is misbehaving — e.g., handoffs from earlier units are misleading or you want a clean retry. When this happens, prefer fixing the handoff (rollback-unit + retry-unit with a corrected `riskNotes`) over keeping memory disabled.
+- Treat dashboard warnings with structured codes as signal: `missing_handoff` means a done unit shipped without context (fix by re-running the unit so the agent emits a handoff JSON block); `oversized_handoff` means the unit's handoff is too long (shrink the notes or raise `state.handoff_size_warn_chars`); `high_attempt_count` means a unit has retried too many times (split the unit or `replan` the scope before retrying again).
 
 ## Useful Outputs
 

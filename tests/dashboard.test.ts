@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -16,6 +16,12 @@ import {
 import type { DashboardSnapshot, GitStatusReader } from "../src/dashboard";
 import { parseGitStatus } from "../src/git";
 import type { GitStatusSnapshot } from "../src/git";
+import {
+  loadPlanState,
+  markUnitStatus,
+  writePlanStateContent,
+} from "../src/plan-state";
+import type { HandoffState } from "../src/plan-state";
 import { MarkdownState } from "../src/state";
 
 test("readDashboardSnapshot summarizes plans, queues, PR lock, and git status", async () => {
@@ -134,6 +140,221 @@ test("readDashboardSnapshot summarizes plans, queues, PR lock, and git status", 
   });
 });
 
+test("readDashboardSnapshot reports handoff coverage and warnings", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const planDir = path.join(root, ".crack", "plans", "memo");
+    const planPath = path.join(planDir, "plan.md");
+    await mkdir(planDir, { recursive: true });
+
+    await writeFile(
+      planPath,
+      [
+        "# Plan: Memo",
+        "",
+        "Branch: codex/memo",
+        "",
+        "## Commit Units",
+        "",
+        "### Commit 1: Add model",
+        "",
+        "Create the model.",
+        "",
+        "### Commit 2: Wire CLI",
+        "",
+        "Expose the command.",
+        "",
+        "### Commit 3: Tricky path",
+        "",
+        "Hard to land.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const loaded = loadPlanState(await readFile(planPath, "utf8"));
+    const richHandoff: HandoffState = {
+      summary: "Implemented model.",
+      changedFiles: ["src/model.ts"],
+      apiNotes: "parseModel(input: string) -> Model",
+      testNotes: "added unit tests",
+      riskNotes: "watch null inputs",
+      followups: [],
+      pin: false,
+    };
+    let next = markUnitStatus(loaded.state, 1, "done", {
+      commit: "abc111",
+      handoff: richHandoff,
+    });
+    next = markUnitStatus(next, 2, "done", {
+      commit: "abc222",
+      handoff: null,
+    });
+    for (let i = 0; i < 3; i += 1) {
+      next = markUnitStatus(next, 3, "needs_work", {
+        reason: "tests",
+        handoff: {
+          summary: "",
+          changedFiles: [],
+          apiNotes: "",
+          testNotes: "",
+          riskNotes: "still failing",
+          followups: ["look at edge case"],
+          pin: false,
+        },
+      });
+    }
+    await writeFile(planPath, writePlanStateContent(next, loaded.body), "utf8");
+    await writeFile(path.join(planDir, "log.md"), "# Log\n", "utf8");
+
+    const snapshot = await readDashboardSnapshot(state, {
+      gitStatusReader: new StubGitStatusReader(parseGitStatus("")),
+    });
+
+    assert.equal(snapshot.plans.length, 1);
+    const plan = snapshot.plans[0];
+    assert.equal(plan.handoff.doneUnits, 2);
+    assert.equal(plan.handoff.unitsWithHandoff, 1);
+    assert.equal(plan.handoff.coveragePercent, 50);
+    assert.equal(plan.handoff.maxAttempt, 3);
+
+    const codes = plan.warnings.map((warning) => warning.code).sort();
+    assert.deepEqual(codes, ["high_attempt_count", "missing_handoff"]);
+    const missing = plan.warnings.find((warning) => warning.code === "missing_handoff");
+    assert.equal(missing?.unitId, 2);
+    assert.match(missing?.suggestedAction ?? "", /COMMIT_UNIT_READY/);
+    const attempt = plan.warnings.find((warning) => warning.code === "high_attempt_count");
+    assert.equal(attempt?.unitId, 3);
+  });
+});
+
+test("readDashboardSnapshot emits oversized_handoff warning when handoff size exceeds threshold", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const planDir = path.join(root, ".crack", "plans", "big");
+    const planPath = path.join(planDir, "plan.md");
+    await mkdir(planDir, { recursive: true });
+
+    await writeFile(
+      planPath,
+      [
+        "# Plan: Big",
+        "",
+        "Branch: codex/big",
+        "",
+        "## Commit Units",
+        "",
+        "### Commit 1: Huge handoff",
+        "",
+        "Land it.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const loaded = loadPlanState(await readFile(planPath, "utf8"));
+    const handoff: HandoffState = {
+      summary: "x".repeat(500),
+      changedFiles: ["src/big.ts"],
+      apiNotes: "y".repeat(500),
+      testNotes: "z".repeat(500),
+      riskNotes: "w".repeat(500),
+      followups: [],
+      pin: false,
+    };
+    const next = markUnitStatus(loaded.state, 1, "done", {
+      commit: "big001",
+      handoff,
+    });
+    await writeFile(planPath, writePlanStateContent(next, loaded.body), "utf8");
+    await writeFile(path.join(planDir, "log.md"), "# Log\n", "utf8");
+
+    const snapshot = await readDashboardSnapshot(state, {
+      gitStatusReader: new StubGitStatusReader(parseGitStatus("")),
+      handoffSizeWarnChars: 100,
+    });
+
+    const plan = snapshot.plans[0];
+    const oversize = plan.warnings.find((warning) => warning.code === "oversized_handoff");
+    assert.ok(oversize, "should emit oversized_handoff warning");
+    assert.equal(oversize?.unitId, 1);
+    assert.match(oversize?.message ?? "", /warn threshold 100/);
+    assert.match(oversize?.suggestedAction ?? "", /handoff_size_warn_chars/);
+  });
+});
+
+test("readDashboardSnapshot reports planning guard warnings", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const planDir = path.join(root, ".crack", "plans", "wide");
+    const planPath = path.join(planDir, "plan.md");
+    await mkdir(planDir, { recursive: true });
+    await writeFile(
+      planPath,
+      [
+        "# Plan: Wide",
+        "",
+        "Branch: codex/wide",
+        "",
+        "## Commit Units",
+        "",
+        "### Commit 1: Too large",
+        "",
+        "x".repeat(80),
+        "",
+        "### Commit 2: Also present",
+        "",
+        "small",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(path.join(planDir, "log.md"), "# Log\n", "utf8");
+
+    const snapshot = await readDashboardSnapshot(state, {
+      gitStatusReader: new StubGitStatusReader(parseGitStatus("")),
+      planningPolicy: {
+        maxUnitBodyChars: 50,
+        maxUnits: 1,
+        warnOnly: true,
+      },
+    });
+
+    const plan = snapshot.plans[0];
+    const codes = plan.warnings.map((warning) => warning.code).sort();
+    assert.deepEqual(codes, ["oversized_unit", "too_many_units"]);
+    assert.equal(plan.warnings.find((warning) => warning.code === "too_many_units")?.unitId, 0);
+    assert.equal(plan.warnings.find((warning) => warning.code === "oversized_unit")?.unitId, 1);
+  });
+});
+
+test("renderDashboard surfaces handoff metrics and warnings", () => {
+  const snapshot = sampleDashboardSnapshot();
+  snapshot.plans[0].handoff = {
+    doneUnits: 2,
+    unitsWithHandoff: 1,
+    coveragePercent: 50,
+    maxAttempt: 4,
+    totalAttempts: 6,
+  };
+  snapshot.plans[0].warnings = [
+    {
+      code: "missing_handoff",
+      unitId: 2,
+      unitTitle: "Render dashboard",
+      message: "Done unit 2 has no handoff context.",
+      suggestedAction: "Re-run the unit to record handoff.",
+    },
+  ];
+
+  const output = renderDashboard(snapshot);
+
+  assert.match(output, /Handoff: 1\/2 done units have handoff \(50%\), max attempts 4 \(total 6\)/);
+  assert.match(output, /Warnings:/);
+  assert.match(output, /\[missing_handoff\] Done unit 2 has no handoff context\./);
+  assert.match(output, /Suggested: Re-run the unit to record handoff\./);
+});
+
 test("readDashboardSnapshot does not initialize missing crack state", async () => {
   await withRepo(async (root) => {
     const state = new MarkdownState(root);
@@ -205,10 +426,10 @@ test("readDashboardSnapshot emits schema_version and not schemaVersion", async (
       gitStatusReader: new StubGitStatusReader(parseGitStatus("")),
     });
 
-    assert.equal(snapshot.schema_version, 1);
+    assert.equal(snapshot.schema_version, 2);
     assert.ok(!("schemaVersion" in snapshot), "schemaVersion must not be present on DashboardSnapshot");
     const json = JSON.parse(JSON.stringify(snapshot)) as Record<string, unknown>;
-    assert.equal(json["schema_version"], 1);
+    assert.equal(json["schema_version"], 2);
     assert.ok(!("schemaVersion" in json), "schemaVersion must not appear in JSON output");
   });
 });
@@ -267,7 +488,7 @@ class StubGitStatusReader implements GitStatusReader {
 
 function sampleDashboardSnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
   return {
-    schema_version: 1,
+    schema_version: 2,
     repoRoot: "/repo/demo",
     crackDir: "/repo/demo/.crack",
     initialized: true,
@@ -345,6 +566,14 @@ function sampleDashboardSnapshot(overrides: Partial<DashboardSnapshot> = {}): Da
             command: "crack run-all --plan .crack/plans/demo/plan.md",
           },
         ],
+        handoff: {
+          doneUnits: 0,
+          unitsWithHandoff: 0,
+          coveragePercent: 100,
+          maxAttempt: 0,
+          totalAttempts: 0,
+        },
+        warnings: [],
       },
     ],
     git: {

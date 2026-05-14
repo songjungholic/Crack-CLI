@@ -33,6 +33,8 @@ Crack CLI is a tool for making these problems slightly less sad.
 
 Crack does not run a daemon, background queue, or secret little scheduler hiding under your desk. Every workflow step happens inside the CLI command you run, and the source of truth is plain Markdown under `.crack/`.
 
+`crack init` also adds `.crack/` to the repository-local `.git/info/exclude` file. The workflow state stays local to your checkout and does not make `run-next` fail its clean working tree check.
+
 ```text
 .crack/
   inbox.md
@@ -88,7 +90,13 @@ Crack reads `.crack/config.yaml` (or `.crackrc.yaml`) on startup. Settings inclu
 
 ### Plan Frontmatter
 
-New plans include machine-readable YAML frontmatter in `plan.md` that stores plan id, branch, status, and per-unit lifecycle data. This lets tools parse plan state reliably without scanning Markdown headings. Legacy plans without frontmatter still work through the existing `Branch:` and `### Commit N:` parsing. See [docs/workflow-design.md](docs/workflow-design.md) for the state machine and field descriptions.
+New plans include machine-readable YAML frontmatter in `plan.md` that stores plan id, branch, status, and per-unit lifecycle data. The current schema is v2 and adds an `attempt` counter and a `handoff` JSON block per unit so future units (and the replan agent) can re-read what shipped without re-deriving it from logs. Legacy and v1 plans still load: missing fields default to `attempt: 0` and `handoff: null`. See [docs/workflow-design.md](docs/workflow-design.md) for the full state machine, handoff lifecycle, and field descriptions.
+
+### Context Memory
+
+`run-next` injects the handoffs from completed units (and risk notes from the last failed attempt) into the implementer prompt so the agent does not have to rediscover what already shipped. `replan` does the same, read-only, so it can fold queued requests into pending units without rewriting completed ones — the CLI restores `plan.md` if it tries.
+
+The rendered handoff section is capped by `memory.max_prompt_chars` and shrunk via `memory.eviction` (default `priority`, alternative `fifo`). Pin a critical handoff with `"pin": true` to keep it through eviction. Disable memory for a single invocation with `--no-memory`, or globally with `memory.enabled: false` in `.crack/config.yaml`.
 
 ### Verify
 
@@ -110,4 +118,4 @@ When `concurrency.mode: worktree` is set in `.crack/config.yaml`, `run-next` and
 
 ### Dashboard JSON
 
-`crack dashboard --json` prints the current state snapshot as machine-readable JSON instead of the rendered text view. Combine with `--watch` for continuous JSON output.
+`crack dashboard --json` prints the current state snapshot as machine-readable JSON instead of the rendered text view. Combine with `--watch` for continuous JSON output. Each plan in the snapshot now includes a `handoff` metrics block (coverage of done units that have handoff, max/total attempt counts) and a `warnings` array with structured codes (`missing_handoff`, `oversized_handoff`, `high_attempt_count`) plus a `suggested_action` field, which is easy to feed into other tools or automation.

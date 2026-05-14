@@ -140,6 +140,7 @@ crack dashboard --root /path/to/repo
 ### `crack init`
 
 `.crack/` 상태 디렉터리를 초기화한다. 기존 `inbox.md`가 있으면 덮어쓰지 않는다.
+또한 저장소 로컬의 `.git/info/exclude`에 `.crack/`를 추가해, Crack 상태 파일이 `run-next`의 clean working tree 검사에 걸리지 않게 한다.
 
 ```bash
 crack init
@@ -190,6 +191,8 @@ crack dashboard --watch --interval 5
 - active plan 목록
 - 각 plan의 commit unit 진행률
 - 다음에 실행할 commit unit
+- 각 plan의 handoff coverage (`완료된 unit 중 handoff 있는 비율`)와 최대 retry 횟수
+- 구조화된 경고 (`missing_handoff`, `oversized_handoff`, `high_attempt_count`) 및 `suggested_action`
 - 추천 `run-all` 명령
 - 최근 log
 
@@ -236,6 +239,12 @@ crack run-next --plan .crack/plans/demo/plan.md --remote
 crack run-next --plan .crack/plans/demo/plan.md --verify
 ```
 
+`--no-memory`를 추가하면 완료된 unit의 handoff와 이전 시도의 risk를 prompt에 주입하지 않는다. 기본값은 주입 활성화이며, `.crack/config.yaml`의 `memory.enabled: false`로 전역 비활성화할 수 있다.
+
+```bash
+crack run-next --plan .crack/plans/demo/plan.md --no-memory
+```
+
 ### `crack run-all`
 
 선택한 Plan의 남은 commit unit을 `run-next` 규칙으로 끝까지 반복한다.
@@ -253,6 +262,12 @@ commit unit 하나가 `needs_work`를 반환하면 즉시 멈춘다. 모든 unit
 
 ```bash
 crack run-all --plan .crack/plans/demo/plan.md --verify
+```
+
+`--no-memory`를 사용하면 handoff 주입을 비활성화한다.
+
+```bash
+crack run-all --plan .crack/plans/demo/plan.md --no-memory
 ```
 
 ### `crack open-pr`
@@ -347,7 +362,13 @@ lock 제거 후 대기 중인 요청을 처리하려면 `crack drain`을 실행�
 crack replan --plan .crack/plans/demo/plan.md
 ```
 
-`queue.md`가 비어 있으면 no-op을 반환한다. agent가 `plan.md`를 업데이트하면 `queue.md`를 비운다. 완료된 unit의 제목이 변경된 것이 감지되면 오류를 내고 queue를 보존한다.
+`queue.md`가 비어 있으면 no-op을 반환한다. agent가 `plan.md`를 업데이트하면 `queue.md`를 비운다. 완료된 unit의 제목, body, `handoff`, `attempt` 값이 변경되면 invariant 검증이 실패하고 plan과 queue가 원상복구된다.
+
+`--no-memory`를 추가하면 read-only handoff context 주입을 비활성화한다.
+
+```bash
+crack replan --plan .crack/plans/demo/plan.md --no-memory
+```
 
 ### `crack retry-unit`
 

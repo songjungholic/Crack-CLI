@@ -9,6 +9,11 @@ import { dirtyPaths, parseGitStatus, stagedPaths } from "../src/git";
 import { ImplementerRunner, parseCommitUnits, selectNextCommitUnit } from "../src/implementer";
 import type { ImplementerAgent, ImplementerAgentInput, ImplementerAgentResult } from "../src/implementer-agent";
 import { buildRetryPrompt, parseCommitUnitReview, parseSessionId } from "../src/implementer-agent";
+import {
+  loadPlanState,
+  markUnitStatus,
+  writePlanStateContent,
+} from "../src/plan-state";
 import { MarkdownState } from "../src/state";
 
 test("parseCommitUnits reads commit headings and content", () => {
@@ -45,21 +50,22 @@ test("selectNextCommitUnit skips completed units from log", () => {
 });
 
 test("parseCommitUnitReview reads ready and needs-work decisions", () => {
-  assert.deepEqual(
-    parseCommitUnitReview('notes\nCOMMIT_UNIT_READY title="Add command" summary="Implemented and checked."'),
-    {
-      status: "ready",
-      title: "Add command",
-      summary: "Implemented and checked.",
-    },
+  const ready = parseCommitUnitReview(
+    'notes\nCOMMIT_UNIT_READY title="Add command" summary="Implemented and checked."',
   );
-  assert.deepEqual(
-    parseCommitUnitReview('COMMIT_UNIT_NEEDS_WORK reason="Tests fail."'),
-    {
-      status: "needs_work",
-      reason: "Tests fail.",
-    },
-  );
+  assert.equal(ready.status, "ready");
+  if (ready.status === "ready") {
+    assert.equal(ready.title, "Add command");
+    assert.equal(ready.summary, "Implemented and checked.");
+    assert.equal(ready.handoff?.summary, "Implemented and checked.");
+  }
+
+  const needsWork = parseCommitUnitReview('COMMIT_UNIT_NEEDS_WORK reason="Tests fail."');
+  assert.equal(needsWork.status, "needs_work");
+  if (needsWork.status === "needs_work") {
+    assert.equal(needsWork.reason, "Tests fail.");
+    assert.equal(needsWork.handoff, null);
+  }
 });
 
 test("parseSessionId reads session id from JSONL", () => {
@@ -108,6 +114,7 @@ test("runNext implements the next unit and commits only paths changed after its 
         status: "ready",
         title: "Wire command",
         summary: "Looks good.",
+        handoff: null,
       },
     });
     const committer = new StubCommitter([
@@ -161,6 +168,7 @@ test("runNext rejects pre-existing unstaged and untracked changes", async () => 
         status: "ready",
         title: "Wire command",
         summary: "Looks good.",
+        handoff: null,
       },
     });
     const committer = new StubCommitter([
@@ -203,6 +211,7 @@ test("runNext does not commit when review needs more work", async () => {
       review: {
         status: "needs_work",
         reason: "Tests fail.",
+        handoff: null,
       },
     });
     const committer = new StubCommitter([
@@ -240,6 +249,7 @@ test("runNext skips a ready unit when no git changes are produced", async () => 
         status: "ready",
         title: "Add model",
         summary: "Already implemented.",
+        handoff: null,
       },
     });
     const committer = new StubCommitter([
@@ -307,6 +317,224 @@ test("buildRetryPrompt without priorFailure falls back to the fresh implementati
   assert.doesNotMatch(prompt, /Re-implementing commit unit/);
 });
 
+test("runNext persists handoff with changed_files derived from git diff after commit", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const plan = await state.createPlan({
+      branchName: "codex/current",
+      planTitle: "Current",
+      prompt: "Initial request",
+      reason: "test setup",
+    });
+    await writePlan(plan.plan);
+
+    const agent = new StubImplementerAgent({
+      sessionId: "session-1",
+      implementationMessage: "implemented",
+      reviewMessage: 'COMMIT_UNIT_READY title="Add model" summary="Looks good."',
+      review: {
+        status: "ready",
+        title: "Add model",
+        summary: "Looks good.",
+        handoff: {
+          summary: "Added model with parseModel",
+          changedFiles: ["agent-self-reported.ts"],
+          apiNotes: "parseModel(input: string)",
+          testNotes: "tests added",
+          riskNotes: "watch null inputs",
+          followups: ["wire CLI"],
+          pin: false,
+        },
+      },
+    });
+    const committer = new StubCommitter([
+      parseGitStatus(""),
+      parseGitStatus(" M .crack/plans/current/log.md\n"),
+      parseGitStatus(" M .crack/plans/current/log.md\n M src/model.ts\n?? src/model.test.ts\n"),
+    ]);
+    const branches = new StubBranchManager();
+
+    const result = await new ImplementerRunner(state, agent, committer, branches).runNext({
+      planPath: plan.plan,
+    });
+
+    assert.equal(result.action, "committed");
+    const loaded = loadPlanState(await readFile(plan.plan, "utf8"));
+    const unit = loaded.state.units[0];
+    assert.equal(unit.status, "done");
+    assert.deepEqual(unit.handoff?.changedFiles, ["src/model.ts", "src/model.test.ts"]);
+    assert.equal(unit.handoff?.apiNotes, "parseModel(input: string)");
+    assert.equal(unit.handoff?.summary, "Added model with parseModel");
+  });
+});
+
+test("runNext stores needs_work handoff with only risk_notes and followups", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const plan = await state.createPlan({
+      branchName: "codex/current",
+      planTitle: "Current",
+      prompt: "Initial request",
+      reason: "test setup",
+    });
+    await writePlan(plan.plan);
+
+    const agent = new StubImplementerAgent({
+      sessionId: "session-1",
+      implementationMessage: "implemented",
+      reviewMessage: 'COMMIT_UNIT_NEEDS_WORK reason="tests"',
+      review: {
+        status: "needs_work",
+        reason: "tests fail in module x",
+        handoff: {
+          summary: "partial work",
+          changedFiles: ["src/x.ts"],
+          apiNotes: "tried parseX",
+          testNotes: "no tests yet",
+          riskNotes: "x.ts may regress y",
+          followups: ["fix tests"],
+          pin: false,
+        },
+      },
+    });
+    const committer = new StubCommitter([parseGitStatus("")]);
+    const branches = new StubBranchManager();
+
+    const result = await new ImplementerRunner(state, agent, committer, branches).runNext({
+      planPath: plan.plan,
+    });
+
+    assert.equal(result.action, "needs_work");
+    const loaded = loadPlanState(await readFile(plan.plan, "utf8"));
+    const unit = loaded.state.units[0];
+    assert.equal(unit.status, "needs_work");
+    assert.equal(unit.attempt, 1);
+    assert.equal(unit.handoff?.summary, "");
+    assert.deepEqual(unit.handoff?.changedFiles, []);
+    assert.equal(unit.handoff?.apiNotes, "");
+    assert.equal(unit.handoff?.testNotes, "");
+    assert.equal(unit.handoff?.riskNotes, "x.ts may regress y");
+    assert.deepEqual(unit.handoff?.followups, ["fix tests"]);
+  });
+});
+
+test("runNext injects completed unit handoffs into agent memory by default", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const plan = await state.createPlan({
+      branchName: "codex/current",
+      planTitle: "Current",
+      prompt: "Initial request",
+      reason: "test setup",
+    });
+    await writePlan(plan.plan);
+
+    const loaded = loadPlanState(await readFile(plan.plan, "utf8"));
+    const stateWithDone = markUnitStatus(loaded.state, 1, "done", {
+      commit: "feedbee",
+      handoff: {
+        summary: "Implemented model with parseModel helper.",
+        changedFiles: ["src/model.ts"],
+        apiNotes: "parseModel(input: string) -> Model",
+        testNotes: "added unit tests",
+        riskNotes: "watch null inputs",
+        followups: ["wire CLI"],
+        pin: false,
+      },
+    });
+    await writeFile(plan.plan, writePlanStateContent(stateWithDone, loaded.body), "utf8");
+
+    const agent = new StubImplementerAgent({
+      sessionId: "session-2",
+      implementationMessage: "implemented",
+      reviewMessage: 'COMMIT_UNIT_READY title="Wire command" summary="Looks good."',
+      review: {
+        status: "ready",
+        title: "Wire command",
+        summary: "Looks good.",
+        handoff: null,
+      },
+    });
+    const committer = new StubCommitter([
+      parseGitStatus(""),
+      parseGitStatus(" M .crack/plans/current/log.md\n"),
+      parseGitStatus(" M .crack/plans/current/log.md\n M src/cli.ts\n"),
+    ]);
+    const branches = new StubBranchManager();
+
+    const result = await new ImplementerRunner(state, agent, committer, branches).runNext({
+      planPath: plan.plan,
+    });
+
+    assert.equal(result.action, "committed");
+    assert.equal(agent.inputs.length, 1);
+    const memory = agent.inputs[0].memory;
+    assert.ok(memory, "memory must be passed when prior unit is done");
+    assert.equal(memory.completedHandoffs.length, 1);
+    assert.equal(memory.completedHandoffs[0].unitId, 1);
+    assert.equal(
+      memory.completedHandoffs[0].handoff.summary,
+      "Implemented model with parseModel helper.",
+    );
+    assert.deepEqual(memory.completedHandoffs[0].handoff.followups, ["wire CLI"]);
+  });
+});
+
+test("runNext omits memory when --no-memory is requested", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const plan = await state.createPlan({
+      branchName: "codex/current",
+      planTitle: "Current",
+      prompt: "Initial request",
+      reason: "test setup",
+    });
+    await writePlan(plan.plan);
+
+    const loaded = loadPlanState(await readFile(plan.plan, "utf8"));
+    const stateWithDone = markUnitStatus(loaded.state, 1, "done", {
+      commit: "feedbee",
+      handoff: {
+        summary: "Implemented model.",
+        changedFiles: ["src/model.ts"],
+        apiNotes: "",
+        testNotes: "",
+        riskNotes: "",
+        followups: [],
+        pin: false,
+      },
+    });
+    await writeFile(plan.plan, writePlanStateContent(stateWithDone, loaded.body), "utf8");
+
+    const agent = new StubImplementerAgent({
+      sessionId: "session-3",
+      implementationMessage: "implemented",
+      reviewMessage: 'COMMIT_UNIT_READY title="Wire command" summary="Looks good."',
+      review: {
+        status: "ready",
+        title: "Wire command",
+        summary: "Looks good.",
+        handoff: null,
+      },
+    });
+    const committer = new StubCommitter([
+      parseGitStatus(""),
+      parseGitStatus(" M .crack/plans/current/log.md\n"),
+      parseGitStatus(" M .crack/plans/current/log.md\n M src/cli.ts\n"),
+    ]);
+    const branches = new StubBranchManager();
+
+    const result = await new ImplementerRunner(state, agent, committer, branches).runNext({
+      planPath: plan.plan,
+      memoryEnabled: false,
+    });
+
+    assert.equal(result.action, "committed");
+    assert.equal(agent.inputs.length, 1);
+    assert.equal(agent.inputs[0].memory, undefined);
+  });
+});
+
 test("runNext passes prior verify failure to agent on retry", async () => {
   await withRepo(async (root) => {
     const state = new MarkdownState(root);
@@ -326,6 +554,7 @@ test("runNext passes prior verify failure to agent on retry", async () => {
         status: "ready",
         title: "Add model",
         summary: "Looks good.",
+        handoff: null,
       },
     });
     const committer = new StubCommitter([

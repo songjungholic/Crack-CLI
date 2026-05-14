@@ -1,9 +1,14 @@
+import { readFile } from "node:fs/promises";
+
 import { changedPathsSince, GitCliBranchManager, GitCliCommitter } from "./git";
 import type { BranchManager } from "./git";
 import { LockManager } from "./locks";
 import type { LockMode } from "./locks";
 import { CodexPlannerAgent } from "./planner-agent";
 import type { PlannerAgent } from "./planner-agent";
+import { DEFAULT_CRACK_CONFIG } from "./config";
+import { assertPlanWithinPlanningLimits } from "./planning-guards";
+import type { PlanningPolicy } from "./planning-guards";
 import { CodexRouterAgent } from "./router-agent";
 import type { RouterAgent, RouterAgentDecision } from "./router-agent";
 import { MarkdownState, slugify, titleFromPrompt } from "./state";
@@ -33,6 +38,7 @@ export class Router {
   private readonly branchPrefix: string;
   private readonly lockMode: LockMode;
   private readonly maxOpenPrs: number;
+  private readonly planningPolicy: PlanningPolicy;
 
   constructor(
     state: MarkdownState,
@@ -42,6 +48,7 @@ export class Router {
     branchPrefix = "codex/",
     lockMode: LockMode = "conservative",
     maxOpenPrs = 1,
+    planningPolicy: PlanningPolicy = DEFAULT_CRACK_CONFIG.planning,
   ) {
     this.state = state;
     this.agent = agent;
@@ -50,6 +57,7 @@ export class Router {
     this.branchPrefix = branchPrefix;
     this.lockMode = lockMode;
     this.maxOpenPrs = maxOpenPrs;
+    this.planningPolicy = planningPolicy;
   }
 
   async route(prompt: string, options: RouteOptions = {}): Promise<RouteDecision> {
@@ -147,6 +155,7 @@ export class Router {
       logPath: paths.log,
       prompt: options.prompt,
       reason: options.reason,
+      planning: this.planningPolicy,
     });
     const afterPlannerStatus = beforePlannerStatus ? await plannerCommitter.status().catch(() => null) : null;
     if (beforePlannerStatus && afterPlannerStatus) {
@@ -156,6 +165,9 @@ export class Router {
         allowedPaths: [relativePath(this.state.repoRoot, paths.plan)],
       });
     }
+
+    assertPlanWithinPlanningLimits(await readFile(paths.plan, "utf8"), this.planningPolicy);
+
     await this.state.appendPlanLog(
       paths,
       [

@@ -2,16 +2,22 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
+import { DEFAULT_CRACK_CONFIG } from "./config";
 import type { GitStatusEntry, GitStatusSnapshot } from "./git";
 import { GitCliCommitter } from "./git";
 import { completedCommitUnitNumbers, parseCommitUnits } from "./implementer";
 import type { CommitUnit } from "./implementer";
 import { LockManager } from "./locks";
-import { loadPlanState } from "./plan-state";
+import type { CommitUnitState, HandoffState } from "./plan-state";
+import { isHandoffEmpty, loadPlanState } from "./plan-state";
+import { collectPlanningIssues } from "./planning-guards";
+import type { PlanningPolicy } from "./planning-guards";
 import { parsePrLock } from "./pr-check";
 import type { PrLock } from "./pr-check";
 import type { MarkdownState, QueuedRequest } from "./state";
 import { parseQueuedRequests } from "./state";
+
+export const DEFAULT_HANDOFF_HIGH_ATTEMPT_THRESHOLD = 3;
 
 export type DashboardSnapshot = {
   schema_version: number;
@@ -46,6 +52,31 @@ export type DashboardPlanSummary = {
   queuedRequestCount: number;
   recentLogEntries: DashboardLogEntry[];
   nextCommands: DashboardNextCommand[];
+  handoff: DashboardHandoffMetrics;
+  warnings: DashboardWarning[];
+};
+
+export type DashboardHandoffMetrics = {
+  doneUnits: number;
+  unitsWithHandoff: number;
+  coveragePercent: number;
+  maxAttempt: number;
+  totalAttempts: number;
+};
+
+export type DashboardWarningCode =
+  | "missing_handoff"
+  | "oversized_handoff"
+  | "high_attempt_count"
+  | "too_many_units"
+  | "oversized_unit";
+
+export type DashboardWarning = {
+  code: DashboardWarningCode;
+  unitId: number;
+  unitTitle: string;
+  message: string;
+  suggestedAction: string;
 };
 
 export type DashboardRequestQueueSummary = {
@@ -111,6 +142,9 @@ export const DASHBOARD_CLEAR_SCREEN = "\x1b[2J\x1b[H";
 
 export type ReadDashboardSnapshotOptions = {
   gitStatusReader?: GitStatusReader;
+  handoffSizeWarnChars?: number;
+  highAttemptThreshold?: number;
+  planningPolicy?: PlanningPolicy;
 };
 
 export type DashboardRefreshOptions = ReadDashboardSnapshotOptions & {
@@ -126,10 +160,16 @@ export async function readDashboardSnapshot(
   state: MarkdownState,
   options: ReadDashboardSnapshotOptions = {},
 ): Promise<DashboardSnapshot> {
+  const thresholds: HandoffThresholds = {
+    handoffSizeWarnChars: options.handoffSizeWarnChars ?? DEFAULT_CRACK_CONFIG.state.handoffSizeWarnChars,
+    highAttemptThreshold: options.highAttemptThreshold ?? DEFAULT_HANDOFF_HIGH_ATTEMPT_THRESHOLD,
+    planningPolicy: options.planningPolicy ?? DEFAULT_CRACK_CONFIG.planning,
+  };
+
   const [inbox, prLock, plans, gitStatus] = await Promise.all([
     readRequestQueue(state.inboxPath),
     readPrLock(state.prLockPath),
-    readPlans(state),
+    readPlans(state, thresholds),
     (options.gitStatusReader ?? new GitCliCommitter(state.repoRoot)).status(),
   ]);
   const managedLocks = await new LockManager(state).readActiveLocks();
@@ -143,7 +183,7 @@ export async function readDashboardSnapshot(
   }));
 
   return {
-    schema_version: 1,
+    schema_version: 2,
     repoRoot: state.repoRoot,
     crackDir: state.crackDir,
     initialized: existsSync(state.crackDir),
@@ -154,6 +194,12 @@ export async function readDashboardSnapshot(
     git: summarizeGitStatus(gitStatus),
   };
 }
+
+type HandoffThresholds = {
+  handoffSizeWarnChars: number;
+  highAttemptThreshold: number;
+  planningPolicy: PlanningPolicy;
+};
 
 export function parseDashboardWatchInterval(value: string | boolean | undefined): number {
   if (value === undefined) {
@@ -264,8 +310,17 @@ export function renderDashboard(snapshot: DashboardSnapshot): string {
         `  Progress: ${plan.commitUnits.completed}/${plan.commitUnits.total} completed`,
         `  Next: ${formatNextCommitUnit(plan.commitUnits.next)}`,
         `  Queued requests: ${formatCount(plan.queuedRequestCount, "request")}`,
+        `  Handoff: ${formatHandoffMetrics(plan.handoff)}`,
         `  Suggested command: ${formatSuggestedCommand(plan)}`,
       );
+
+      if (plan.warnings.length > 0) {
+        lines.push("  Warnings:");
+        for (const warning of plan.warnings) {
+          lines.push(`    - [${warning.code}] ${warning.message}`);
+          lines.push(`      Suggested: ${warning.suggestedAction}`);
+        }
+      }
     }
   }
 
@@ -325,7 +380,10 @@ async function readPrLock(lockPath: string): Promise<DashboardPrLockSummary | nu
   };
 }
 
-async function readPlans(state: MarkdownState): Promise<DashboardPlanSummary[]> {
+async function readPlans(
+  state: MarkdownState,
+  thresholds: HandoffThresholds,
+): Promise<DashboardPlanSummary[]> {
   if (!existsSync(state.plansDir)) {
     return [];
   }
@@ -360,6 +418,7 @@ async function readPlans(state: MarkdownState): Promise<DashboardPlanSummary[]> 
           queueContent,
           logContent,
           fallbackBranchName: entry.name,
+          thresholds,
         });
       }),
   );
@@ -379,6 +438,7 @@ function summarizePlan(input: {
   queueContent: string;
   logContent: string;
   fallbackBranchName: string;
+  thresholds: HandoffThresholds;
 }): DashboardPlanSummary {
   const units = parseCommitUnits(input.planContent);
   const loadedState = loadPlanState(input.planContent, input.logContent).state;
@@ -393,6 +453,12 @@ function summarizePlan(input: {
     .filter((unit) => completed.has(unit.number))
     .map((unit) => unit.number);
   const relativePlanPath = relativePath(input.repoRoot, input.planPath);
+
+  const handoff = computeHandoffMetrics(loadedState.units);
+  const warnings = [
+    ...computeHandoffWarnings(loadedState.units, input.thresholds),
+    ...computePlanningWarnings(input.planContent, input.thresholds.planningPolicy),
+  ];
 
   return {
     directory: input.directory,
@@ -421,7 +487,105 @@ function summarizePlan(input: {
     queuedRequestCount: parseQueuedRequests(input.queueContent).length,
     recentLogEntries: recentLogEntries(input.logContent),
     nextCommands: remainingUnits.length > 0 ? nextCommands(relativePlanPath) : [],
+    handoff,
+    warnings,
   };
+}
+
+function computeHandoffMetrics(units: CommitUnitState[]): DashboardHandoffMetrics {
+  let doneUnits = 0;
+  let unitsWithHandoff = 0;
+  let maxAttempt = 0;
+  let totalAttempts = 0;
+
+  for (const unit of units) {
+    const attempt = unit.attempt ?? 0;
+    totalAttempts += attempt;
+    if (attempt > maxAttempt) {
+      maxAttempt = attempt;
+    }
+
+    if (unit.status !== "done") {
+      continue;
+    }
+
+    doneUnits += 1;
+    if (unit.handoff && !isHandoffEmpty(unit.handoff)) {
+      unitsWithHandoff += 1;
+    }
+  }
+
+  const coveragePercent = doneUnits === 0 ? 100 : Math.round((unitsWithHandoff / doneUnits) * 100);
+
+  return {
+    doneUnits,
+    unitsWithHandoff,
+    coveragePercent,
+    maxAttempt,
+    totalAttempts,
+  };
+}
+
+function computeHandoffWarnings(
+  units: CommitUnitState[],
+  thresholds: HandoffThresholds,
+): DashboardWarning[] {
+  const warnings: DashboardWarning[] = [];
+
+  for (const unit of units) {
+    if (unit.status === "done") {
+      if (!unit.handoff || isHandoffEmpty(unit.handoff)) {
+        warnings.push({
+          code: "missing_handoff",
+          unitId: unit.id,
+          unitTitle: unit.title,
+          message: `Done unit ${unit.id} ("${unit.title}") has no handoff context recorded.`,
+          suggestedAction:
+            "Re-run the unit or run rollback-unit + retry-unit so the agent emits COMMIT_UNIT_READY with a handoff JSON block.",
+        });
+      } else {
+        const size = handoffSize(unit.handoff);
+        if (size > thresholds.handoffSizeWarnChars) {
+          warnings.push({
+            code: "oversized_handoff",
+            unitId: unit.id,
+            unitTitle: unit.title,
+            message: `Handoff for unit ${unit.id} ("${unit.title}") is ${size} chars (warn threshold ${thresholds.handoffSizeWarnChars}).`,
+            suggestedAction:
+              "Shorten api_notes/risk_notes/test_notes in the next pass, or raise state.handoff_size_warn_chars in .crack/config.yaml.",
+          });
+        }
+      }
+    }
+
+    const attempt = unit.attempt ?? 0;
+    if (attempt >= thresholds.highAttemptThreshold) {
+      warnings.push({
+        code: "high_attempt_count",
+        unitId: unit.id,
+        unitTitle: unit.title,
+        message: `Unit ${unit.id} ("${unit.title}") has ${attempt} attempts.`,
+        suggestedAction:
+          "Open the plan and split the unit, or run replan to revise scope before retrying.",
+      });
+    }
+  }
+
+  return warnings;
+}
+
+function handoffSize(handoff: HandoffState): number {
+  return JSON.stringify(handoff).length;
+}
+
+function computePlanningWarnings(planContent: string, policy: PlanningPolicy): DashboardWarning[] {
+  return collectPlanningIssues(planContent, policy).map((issue) => ({
+    code: issue.code,
+    unitId: issue.unitNumber ?? 0,
+    unitTitle: issue.unitTitle ?? "Plan",
+    message: issue.message,
+    suggestedAction: issue.suggestedAction,
+  }));
 }
 
 function summarizeGitStatus(status: GitStatusSnapshot): DashboardGitStatusSummary {
@@ -560,6 +724,14 @@ function formatNextCommitUnit(unit: DashboardCommitUnitSummary | null): string {
   }
 
   return `Commit ${unit.number} - ${unit.title}`;
+}
+
+function formatHandoffMetrics(metrics: DashboardHandoffMetrics): string {
+  const coverage = `${metrics.unitsWithHandoff}/${metrics.doneUnits} done units have handoff (${metrics.coveragePercent}%)`;
+  const attempts = metrics.maxAttempt > 0
+    ? `, max attempts ${metrics.maxAttempt} (total ${metrics.totalAttempts})`
+    : "";
+  return `${coverage}${attempts}`;
 }
 
 function formatSuggestedCommand(plan: DashboardPlanSummary): string {

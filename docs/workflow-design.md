@@ -67,11 +67,11 @@ pending → running → done
 | `skipped` | Unit was deliberately skipped via `skip-unit`. |
 | `rolled_back` | Unit commit was reverted via `rollback-unit`. |
 
-### Plan frontmatter schema (v1)
+### Plan frontmatter schema (v2)
 
 ```yaml
 ---
-schema_version: 1
+schema_version: 2
 id: my-plan-id
 title: "Short plan title"
 branch: feature/my-plan
@@ -86,6 +86,8 @@ units:
     started_at: null
     completed_at: null
     reason: null
+    attempt: 0
+    handoff: null
 ---
 # Plan: Short plan title
 
@@ -93,7 +95,59 @@ Branch: feature/my-plan
 ...
 ```
 
-Legacy plans (no frontmatter) are read by parsing `Branch:` and `### Commit N:` headings from the body. Unit completion is inferred from `Completed commit unit N` entries in `log.md`.
+The two new fields in v2 are:
+
+- `attempt` — number of times this unit has failed (e.g., gone to `needs_work` or `rolled_back`). Reset to `0` when the unit is committed.
+- `handoff` — JSON-serialized `HandoffState` recorded after the unit completes, or `null` if the unit has not produced a handoff yet.
+
+`HandoffState` is structured context that the implementer agent emits about a finished unit so future units (and the replan agent) can read it without re-deriving:
+
+```jsonc
+{
+  "summary": "Added parseModel(input) with null guard.",
+  "changedFiles": ["src/model.ts", "src/model.test.ts"],
+  "apiNotes": "parseModel(input: string) -> Model | null",
+  "testNotes": "added two new unit tests in src/model.test.ts",
+  "riskNotes": "callers must handle null model on empty input",
+  "followups": ["wire parseModel into router"],
+  "pin": false
+}
+```
+
+Set `pin: true` on a handoff to mark it as required context — the memory injector will preserve pinned handoffs and only evict their fields as a last resort, so use this sparingly for genuinely cross-cutting changes (e.g., a new shared API).
+
+Legacy plans (no frontmatter) and v1 plans are still loaded: missing fields default to `attempt: 0` and `handoff: null`, and `schema_version` is normalized at read time. The CLI rewrites them as v2 on the next state mutation.
+
+### Handoff lifecycle by unit transition
+
+| Transition | Effect on `handoff` | Effect on `attempt` |
+|---|---|---|
+| `pending → running` | unchanged | unchanged |
+| `running → done` | replaced with the agent's handoff (or one derived from `summary` + `git diff` if the agent omitted it) | reset to `0` |
+| `running → needs_work` | preserves only `riskNotes` and `followups`; other fields are blanked | incremented by 1 |
+| `running → skipped` | reduced to just `summary` (or the reason) | unchanged |
+| `done → rolled_back` | rollback reason is appended to `riskNotes`; other fields preserved | unchanged |
+| `* → pending` (retry-unit) | handoff and attempt are preserved verbatim so the agent can see prior risk notes | unchanged |
+
+The result is that completed units always carry context forward, retries see what went wrong last time, and rolled-back units remember why they were rolled back.
+
+## Memory injection into agent prompts
+
+`run-next` and `replan` both read completed-unit handoffs from `plan.md` and render them into the prompt so the agent does not have to re-discover them.
+
+- **Implementer prompt** includes a `# Completed unit handoffs` section (one block per completed unit) and, on a retry, a `# Previous attempt risks` section sourced from the previous attempt's `riskNotes` and `followups`.
+- **Replan prompt** includes a `# Completed unit handoffs (read-only)` section so the agent can fold queued requests into pending units without re-deriving what already shipped. The replan agent is instructed not to modify completed units; the CLI enforces this with an invariant check that aborts if the agent rewrites a completed unit's body, `handoff`, or `attempt`.
+
+Memory is rendered by `src/memory-prompt.ts` with a character budget and an eviction policy:
+
+| Policy | Behavior |
+|---|---|
+| `priority` (default) | Evicts unpinned fields in the order `testNotes → summary → followups → changedFiles → riskNotes → apiNotes`. Once a unit has no fields left, the whole unit is dropped. Pinned handoffs (`pin: true`) are always kept; their fields are only evicted after all unpinned units are gone. |
+| `fifo` | Drops the oldest unit (by `unitId`) first, regardless of pin state. |
+
+If the rendered handoff text exceeds `memory.max_prompt_chars`, the budget is enforced and the dropped fields/units are recorded as eviction events on the render result for debugging and future tooling.
+
+To opt out of memory injection for a single invocation, pass `--no-memory` to `run-next`, `run-all`, or `replan`. To disable it globally, set `memory.enabled: false` in `.crack/config.yaml`.
 
 ## Agent roles
 
@@ -146,7 +200,16 @@ All structured output shapes are defined in `src/agent-protocol.ts`. The CLI par
   "title": "Add feature X",
   "summary": "All tests pass. Files changed: src/x.ts.",
   "filesChanged": ["src/x.ts"],
-  "confidence": 0.95
+  "confidence": 0.95,
+  "handoff": {
+    "summary": "Added parseFeatureX(input) with null guard.",
+    "changedFiles": ["src/x.ts", "src/x.test.ts"],
+    "apiNotes": "parseFeatureX(input: string) -> FeatureX | null",
+    "testNotes": "added two new unit tests in src/x.test.ts",
+    "riskNotes": "callers must handle null on empty input",
+    "followups": ["wire parseFeatureX into router"],
+    "pin": false
+  }
 }
 ```
 
@@ -154,9 +217,20 @@ All structured output shapes are defined in `src/agent-protocol.ts`. The CLI par
 {
   "type": "commit_unit_needs_work",
   "reason": "Tests still fail in src/x.test.ts.",
-  "suggestedNextStep": "Fix the null-check in x.ts line 42."
+  "suggestedNextStep": "Fix the null-check in x.ts line 42.",
+  "handoff": {
+    "summary": "",
+    "changedFiles": [],
+    "apiNotes": "",
+    "testNotes": "",
+    "riskNotes": "x.ts may regress y on null input",
+    "followups": ["fix null guard before retry"],
+    "pin": false
+  }
 }
 ```
+
+The `handoff` field is optional for backward compatibility. If the agent omits it on a `commit_unit_ready`, the CLI falls back to deriving a summary-only handoff from `summary`. On `commit_unit_needs_work`, only `riskNotes` and `followups` are preserved across retries; other fields are blanked when the unit returns to pending.
 
 ### MergeAgentResult
 
@@ -210,9 +284,11 @@ When `concurrency.mode: worktree` is set in `.crack/config.yaml`, `run-next` and
 
 ## Execution
 
-`run-next` executes one commit unit. It prepares the branch, asks the implementer to work, reviews the result, optionally runs verification commands, validates write boundaries, and then commits only the paths changed after the unit baseline.
+`run-next` executes one commit unit. It prepares the branch, asks the implementer to work (passing completed-unit handoffs and previous-attempt risks as prompt memory), reviews the result, optionally runs verification commands, validates write boundaries, and then commits only the paths changed after the unit baseline. After the commit, it persists the resulting `handoff` (with `changedFiles` reconciled against the actual git diff) into `plan.md`.
 
 `run-all` repeats `run-next` until the plan is complete or a unit reaches `needs_work`. Remote PR behavior remains opt-in unless config explicitly changes the branch mode.
+
+`replan` folds queued requests into pending units. Completed units, their `handoff`, and their `attempt` counters are immutable; the CLI restores `plan.md` from the original snapshot if the replan agent modifies any of them.
 
 ## Safety rules
 

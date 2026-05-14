@@ -140,7 +140,7 @@ function parseScalar(value: string): unknown {
     (trimmed.startsWith("\"") && trimmed.endsWith("\""))
     || (trimmed.startsWith("'") && trimmed.endsWith("'"))
   ) {
-    return trimmed.slice(1, -1).replace(/\\"/g, "\"");
+    return unescapeYamlString(trimmed.slice(1, -1));
   }
 
   return trimmed;
@@ -155,9 +155,48 @@ function formatScalar(value: unknown): string {
   }
 
   const stringValue = String(value);
-  if (!stringValue || /[:#\n\r]|^\s|\s$/.test(stringValue)) {
-    return `"${stringValue.replace(/"/g, "\\\"")}"`;
+  if (!stringValue || /[:#\n\r\t"\\]|^\s|\s$/.test(stringValue)) {
+    return `"${escapeYamlString(stringValue)}"`;
   }
 
   return stringValue;
+}
+
+function escapeYamlString(input: string): string {
+  let result = "";
+  for (const ch of input) {
+    if (ch === "\\") {
+      result += "\\\\";
+    } else if (ch === "\"") {
+      result += "\\\"";
+    } else if (ch === "\n") {
+      result += "\\n";
+    } else if (ch === "\r") {
+      result += "\\r";
+    } else if (ch === "\t") {
+      result += "\\t";
+    } else {
+      result += ch;
+    }
+  }
+  return result;
+}
+
+function unescapeYamlString(input: string): string {
+  let result = "";
+  let index = 0;
+  while (index < input.length) {
+    const ch = input[index];
+    if (ch === "\\" && index + 1 < input.length) {
+      const next = input[index + 1];
+      if (next === "\\") { result += "\\"; index += 2; continue; }
+      if (next === "\"") { result += "\""; index += 2; continue; }
+      if (next === "n") { result += "\n"; index += 2; continue; }
+      if (next === "r") { result += "\r"; index += 2; continue; }
+      if (next === "t") { result += "\t"; index += 2; continue; }
+    }
+    result += ch;
+    index += 1;
+  }
+  return result;
 }

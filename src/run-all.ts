@@ -1,5 +1,6 @@
 import type { RunNextOptions, RunNextResult } from "./implementer";
 import { ImplementerRunner } from "./implementer";
+import type { MemoryEvictionMode } from "./memory-prompt";
 import { MergeRunner } from "./merge";
 import type {
   LocalMergeOptions,
@@ -22,6 +23,9 @@ export type RunAllOptions = {
   maxFixAttempts?: number;
   lockMode?: OpenPullRequestOptions["lockMode"];
   maxOpenPrs?: OpenPullRequestOptions["maxOpenPrs"];
+  memoryEnabled?: boolean;
+  memoryMaxChars?: number;
+  memoryEviction?: MemoryEvictionMode;
 };
 
 export type RunAllResult =
@@ -113,6 +117,9 @@ export class RunAllRunner {
         verify: options.verify,
         verifyCommands: options.verifyCommands,
         maxFixAttempts: options.maxFixAttempts,
+        memoryEnabled: options.memoryEnabled,
+        memoryMaxChars: options.memoryMaxChars,
+        memoryEviction: options.memoryEviction,
       });
       steps.push(result);
       planPath = result.planPath;

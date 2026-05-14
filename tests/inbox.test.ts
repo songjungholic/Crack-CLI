@@ -54,6 +54,18 @@ test("parseQueuedRequests reads queued prompts in order", () => {
   ]);
 });
 
+test("initialize adds .crack to git info exclude", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+
+    await state.initialize();
+    await state.initialize();
+
+    const exclude = await readFile(path.join(root, ".git", "info", "exclude"), "utf8");
+    assert.equal(exclude.split(/\r?\n/).filter((line) => line.trim() === ".crack/").length, 1);
+  });
+});
+
 test("drain routes inbox requests and clears processed entries", async () => {
   await withRepo(async (root) => {
     const state = new MarkdownState(root);

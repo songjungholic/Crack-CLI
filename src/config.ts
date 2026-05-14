@@ -23,8 +23,19 @@ export type CrackConfig = {
     mode: "conservative" | "per-plan";
     maxOpenPrs: number;
   };
+  memory: {
+    enabled: boolean;
+    maxPromptChars: number;
+    eviction: "priority" | "fifo";
+  };
+  planning: {
+    maxUnitBodyChars: number;
+    maxUnits: number;
+    warnOnly: boolean;
+  };
   state: {
     schemaVersion: number;
+    handoffSizeWarnChars: number;
   };
 };
 
@@ -49,8 +60,19 @@ export const DEFAULT_CRACK_CONFIG: CrackConfig = {
     mode: "conservative",
     maxOpenPrs: 1,
   },
+  memory: {
+    enabled: true,
+    maxPromptChars: 32000,
+    eviction: "priority",
+  },
+  planning: {
+    maxUnitBodyChars: 4000,
+    maxUnits: 8,
+    warnOnly: true,
+  },
   state: {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    handoffSizeWarnChars: 4000,
   },
 };
 
@@ -126,6 +148,30 @@ export function normalizeConfig(rawConfig: Record<string, unknown>): CrackConfig
   const state = objectValue(rawConfig, "state");
   if (state) {
     config.state.schemaVersion = numberValue(state, "schema_version", "schemaVersion") ?? config.state.schemaVersion;
+    config.state.handoffSizeWarnChars = numberValue(
+      state,
+      "handoff_size_warn_chars",
+      "handoffSizeWarnChars",
+    ) ?? config.state.handoffSizeWarnChars;
+  }
+
+  const memory = objectValue(rawConfig, "memory");
+  if (memory) {
+    config.memory.enabled = booleanValue(memory, "enabled") ?? config.memory.enabled;
+    config.memory.maxPromptChars = numberValue(memory, "max_prompt_chars", "maxPromptChars")
+      ?? config.memory.maxPromptChars;
+    const eviction = stringValue(memory, "eviction");
+    if (eviction) {
+      config.memory.eviction = parseEnum(eviction, ["priority", "fifo"], "memory.eviction");
+    }
+  }
+
+  const planning = objectValue(rawConfig, "planning");
+  if (planning) {
+    config.planning.maxUnitBodyChars = numberValue(planning, "max_unit_body_chars", "maxUnitBodyChars")
+      ?? config.planning.maxUnitBodyChars;
+    config.planning.maxUnits = numberValue(planning, "max_units", "maxUnits") ?? config.planning.maxUnits;
+    config.planning.warnOnly = booleanValue(planning, "warn_only", "warnOnly") ?? config.planning.warnOnly;
   }
 
   return config;
@@ -200,6 +246,8 @@ function cloneDefaultConfig(): CrackConfig {
     verify: { ...DEFAULT_CRACK_CONFIG.verify, commands: [...DEFAULT_CRACK_CONFIG.verify.commands] },
     concurrency: { ...DEFAULT_CRACK_CONFIG.concurrency },
     locks: { ...DEFAULT_CRACK_CONFIG.locks },
+    memory: { ...DEFAULT_CRACK_CONFIG.memory },
+    planning: { ...DEFAULT_CRACK_CONFIG.planning },
     state: { ...DEFAULT_CRACK_CONFIG.state },
   };
 }
@@ -290,9 +338,15 @@ function stringArrayValue(source: Record<string, unknown>, ...keys: string[]): s
   return undefined;
 }
 
-function booleanValue(source: Record<string, unknown>, key: string): boolean | undefined {
-  const value = source[key];
-  return typeof value === "boolean" ? value : undefined;
+function booleanValue(source: Record<string, unknown>, ...keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "boolean") {
+      return value;
+    }
+  }
+
+  return undefined;
 }
 
 function numberValue(source: Record<string, unknown>, ...keys: string[]): number | undefined {

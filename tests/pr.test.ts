@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 
 import { PullRequestRunner, parsePullRequestUrl } from "../src/pr";
 import type { PullRequest, PullRequestCreator, PullRequestInput } from "../src/pr";
+import { loadPlanState, markUnitStatus, writePlanStateContent } from "../src/plan-state";
 import { Router } from "../src/router";
 import { MarkdownState } from "../src/state";
 
@@ -123,6 +124,38 @@ test("openWhenReady waits until all commit units are complete", async () => {
     const creator = new StubPullRequestCreator("https://github.com/example/repo/pull/7");
     const result = await new PullRequestRunner(state, creator).openWhenReady({
       planPath: plan.plan,
+    });
+
+    assert.deepEqual(result, {
+      action: "not_ready",
+      planPath: plan.plan,
+      reason: "Commit units not complete: 2.",
+    });
+    assert.equal(creator.inputs.length, 0);
+  });
+});
+
+test("openWhenReady prefers frontmatter status over stale completed log entries", async () => {
+  await withRepo(async (root) => {
+    const state = new MarkdownState(root);
+    const plan = await state.createPlan({
+      branchName: "codex/current",
+      planTitle: "Current",
+      prompt: "Initial request",
+      reason: "test setup",
+    });
+    await writePlan(plan.plan);
+    await writeFile(plan.log, "- Completed commit unit 1.\n- Completed commit unit 2.\n", "utf8");
+
+    const loaded = loadPlanState(await readFile(plan.plan, "utf8"), await readFile(plan.log, "utf8"));
+    let next = markUnitStatus(loaded.state, 1, "done", { commit: "abc111" });
+    next = markUnitStatus(next, 2, "pending", { reason: "Retry requested from done." });
+    await writeFile(plan.plan, writePlanStateContent(next, loaded.body), "utf8");
+
+    const creator = new StubPullRequestCreator("https://github.com/example/repo/pull/7");
+    const result = await new PullRequestRunner(state, creator).openWhenReady({
+      planPath: plan.plan,
+      branchMode: "remote",
     });
 
     assert.deepEqual(result, {
